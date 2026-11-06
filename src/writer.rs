@@ -300,11 +300,11 @@ mod test {
         feed.insert_field("title", json!("My feed"));
 
         assert_eq!(writer.update_feed(&feed).await?.len(), 2);
-        let version = writer.feed().version().await;
+        let version = writer.feed().version();
 
         assert!(writer.update_feed(&feed).await?.is_empty());
         assert_eq!(
-            writer.feed().version().await,
+            writer.feed().version(),
             version,
             "a second update with an unchanged feed must not append a block"
         );

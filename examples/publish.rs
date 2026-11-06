@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
 
     // Append on a timer so a subscriber that attaches later sees the feed grow live.
-    let mut n = peer.feed().version().await;
+    let mut n = peer.feed().version();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,

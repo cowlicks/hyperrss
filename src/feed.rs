@@ -80,8 +80,8 @@ impl OrderedHyperbee {
     }
 
     /// The number of blocks in the underlying Hypercore.
-    pub async fn version(&self) -> u64 {
-        self.bee.version().await
+    pub fn version(&self) -> u64 {
+        self.bee.version()
     }
 
     fn key_sub(&self) -> Prefixed {
@@ -248,11 +248,11 @@ mod test {
 
         let wrote = feed.maybe_update_metadata(b"title", b"a").await.unwrap();
         assert!(wrote);
-        let version_after_first_write = feed.version().await;
+        let version_after_first_write = feed.version();
 
         let wrote_again = feed.maybe_update_metadata(b"title", b"a").await.unwrap();
         assert!(!wrote_again);
-        assert_eq!(feed.version().await, version_after_first_write);
+        assert_eq!(feed.version(), version_after_first_write);
 
         let wrote_changed = feed.maybe_update_metadata(b"title", b"b").await.unwrap();
         assert!(wrote_changed);
