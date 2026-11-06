@@ -13,6 +13,7 @@ use hyperbee::{
     prefixed::{Prefixed, PrefixedConfig},
     traverse::{TraverseConfigBuilder, TraverseConfigBuilderError},
 };
+use hypercore::{HypercoreError, replication::UpdateOptions};
 use thiserror::Error;
 
 use crate::const_::RSS_METADATA_FIELDS;
@@ -82,6 +83,12 @@ impl OrderedHyperbee {
     /// The number of blocks in the underlying Hypercore.
     pub fn version(&self) -> u64 {
         self.bee.version()
+    }
+
+    /// Fetch the newest state of the underlying Hypercore from connected peers. See
+    /// [`Peer::update`](crate::Peer::update) for what this does and does not guarantee.
+    pub async fn update(&self, options: UpdateOptions) -> Result<bool, HypercoreError> {
+        self.bee.core().update(options).await
     }
 
     fn key_sub(&self) -> Prefixed {

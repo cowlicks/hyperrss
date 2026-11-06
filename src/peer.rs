@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use corestore::Corestore;
 use hyperbee::Hyperbee;
-use hypercore::{Hypercore, PartialKeypair, VerifyingKey};
+use hypercore::{Hypercore, PartialKeypair, VerifyingKey, replication::UpdateOptions};
 use hypercore_handshake::CipherTrait;
 use hyperswarm::Topic;
 use serde::{Deserialize, Serialize};
@@ -43,8 +43,9 @@ pub enum PeerError {
     /// An error from the keyed blobs store.
     #[error("error from keyed blobs: {0}")]
     KeyedBlobs(#[from] KeyedBlobsError),
-    /// An error from the `keys` core itself.
-    #[error("error from the keys core: {0}")]
+    /// An error from one of the peer's cores, used directly rather than through the feed or
+    /// the keyed blobs.
+    #[error("error from hypercore: {0}")]
     Hypercore(#[from] hypercore::HypercoreError),
     /// An error from the swarm, or from the DHT underneath it.
     #[error("error from hyperswarm: {0}")]
@@ -311,6 +312,27 @@ impl Peer {
         Ok(())
     }
 
+    /// Fetch the newest state of all 4 cores from connected peers (JS: `Peer.update`). Resolves
+    /// `Ok(true)` if any core grew, and `Ok(false)` if peers confirmed there is nothing newer,
+    /// which is always the answer on a writer.
+    ///
+    /// This updates each core's *verified length*, not its blocks, which are fetched when read.
+    ///
+    /// A reader also follows the writer in the background, so `Ok(false)` can mean the news
+    /// arrived just before this call: check the data rather than looping until `Ok(true)`.
+    ///
+    /// With [`UpdateOptions`]'s defaults this waits forever if no peer ever connects, so set
+    /// [`UpdateOptions::timeout`] unless a connection is already up. Each core gets the whole
+    /// timeout, and they run concurrently.
+    pub async fn update(&self, options: UpdateOptions) -> Result<bool, PeerError> {
+        let (keys_grew, feed_grew, keyed_blobs_grew) = tokio::try_join!(
+            self.keys_core.update(options.clone()),
+            self.feed.update(options.clone()),
+            self.keyed_blobs.update(options),
+        )?;
+        Ok(keys_grew || feed_grew || keyed_blobs_grew)
+    }
+
     /// The peer's feed.
     pub fn feed(&self) -> &OrderedHyperbee {
         &self.feed
@@ -420,15 +442,31 @@ pub(crate) mod test {
     /// 4 cores (`keys`, `feed`, `blobKeys`, `blobs`).
     pub(crate) async fn connected_writer_and_reader()
     -> Result<(Peer, Peer), Box<dyn std::error::Error>> {
-        let store_a = Corestore::new_mem().await;
-        let store_b = Corestore::new_mem().await;
-        let writer = Peer::writer(&store_a, "feed").await?;
+        let writer = unconnected_writer().await?;
+        let reader = connect_a_reader(&writer).await?;
+        Ok((writer, reader))
+    }
 
+    pub(crate) async fn unconnected_writer() -> Result<Peer, Box<dyn std::error::Error>> {
+        Ok(Peer::writer(&Corestore::new_mem().await, "feed").await?)
+    }
+
+    pub(crate) async fn connect_a_reader(
+        writer: &Peer,
+    ) -> Result<Peer, Box<dyn std::error::Error>> {
         let (a_to_b, b_to_a) = create_connected_streams();
         writer.add_stream(a_to_b).await?;
-        let reader = Peer::reader(&store_b, writer.keys_core_public_key(), b_to_a).await?;
+        let store = Corestore::new_mem().await;
+        Ok(Peer::reader(&store, writer.keys_core_public_key(), b_to_a).await?)
+    }
 
-        Ok((writer, reader))
+    /// [`UpdateOptions`] with a deadline, so a broken `update` fails the test instead of
+    /// hanging it.
+    pub(crate) fn update_options_with_timeout() -> UpdateOptions {
+        UpdateOptions {
+            timeout: Some(REPLICATION_BUDGET),
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -446,6 +484,98 @@ pub(crate) mod test {
         let (w, r) = (writer.public_keys(), reader.public_keys());
         assert_eq!(w.blob_keys, r.blob_keys);
         assert_eq!(w.blobs, r.blobs);
+        Ok(())
+    }
+
+    /// Everything is written before the reader connects, so its cores start empty and `update`
+    /// has to wait for all of them. (Polling `update` for a write made after connecting would
+    /// be racy: the reader can pick it up in the background between two calls.)
+    #[tokio::test]
+    async fn update_brings_a_new_reader_up_to_date_on_every_core()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        writer.feed().put_ordered_item(b"hello", b"world").await?;
+        writer
+            .keyed_blobs()
+            .put(b"picture.png", b"not really a png")
+            .await?;
+
+        let reader = connect_a_reader(&writer).await?;
+        assert!(reader.update(update_options_with_timeout()).await?);
+
+        assert!(reader.feed().has_key(b"hello").await?);
+        assert_eq!(
+            reader.keyed_blobs().get(b"picture.png").await?,
+            Some(b"not really a png".to_vec())
+        );
+        Ok(())
+    }
+
+    /// The `update_asks_*` tests each leave one core as the only one with news, so `Ok(true)`
+    /// can only have come from asking it. Reading the data afterwards would prove nothing: the
+    /// reader follows the writer in the background, so a skipped core still catches up.
+    #[tokio::test]
+    async fn update_asks_the_keys_core() -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        let (a_to_b, b_to_a) = create_connected_streams();
+        writer.add_stream(a_to_b).await?;
+
+        // `Peer::reader` would read the keys core before returning, so open one directly.
+        let store = Corestore::new_mem().await;
+        let keys_core = store
+            .get_from_verifying_key(&writer.keys_core_public_key())
+            .await?;
+        let reader = Peer::from_keys(&store, keys_core, writer.public_keys()).await?;
+        reader.add_stream(b_to_a).await?;
+
+        assert!(reader.update(update_options_with_timeout()).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_asks_the_feed_core() -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        writer.feed().put_ordered_item(b"hello", b"world").await?;
+
+        let reader = connect_a_reader(&writer).await?;
+        assert!(reader.update(update_options_with_timeout()).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_asks_the_keyed_blobs() -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        writer
+            .keyed_blobs()
+            .put(b"picture.png", b"not really a png")
+            .await?;
+
+        let reader = connect_a_reader(&writer).await?;
+        assert!(reader.update(update_options_with_timeout()).await?);
+        Ok(())
+    }
+
+    /// Two of the reader's cores are empty here, and `update` must not wait on them.
+    #[tokio::test]
+    async fn update_reports_nothing_new_once_a_reader_has_caught_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        writer.feed().put_ordered_item(b"hello", b"world").await?;
+
+        let reader = connect_a_reader(&writer).await?;
+        reader.update(update_options_with_timeout()).await?;
+
+        assert!(!reader.update(update_options_with_timeout()).await?);
+        Ok(())
+    }
+
+    /// A writer's cores are writable, so there is nothing to fetch, and it must not wait for a
+    /// peer to tell it so.
+    #[tokio::test]
+    async fn update_on_a_writer_with_no_peers_returns_false()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        assert!(!writer.update(update_options_with_timeout()).await?);
         Ok(())
     }
 

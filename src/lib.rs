@@ -29,4 +29,6 @@ pub use swarm::DiscoveryOptions;
 // Re-exported so downstream crates can build and configure a swarm without depending on
 // `hyperswarm` themselves.
 pub use hyperswarm::{DhtConfig, Swarm, SwarmConfig, Topic};
+// Re-exported because it is the argument of [`Peer::update`].
+pub use hypercore::replication::UpdateOptions;
 pub use writer::NewItem;

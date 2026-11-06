@@ -9,7 +9,7 @@ use hyperbee::{traverse::TraverseConfig, Hyperbee, HyperbeeError};
 use hyperblobs::{
     GetOptions, Hyperblobs, HyperblobsBuilder, HyperblobsBuilderError, PutBlob, PutOptions,
 };
-use hypercore::Hypercore;
+use hypercore::{Hypercore, HypercoreError, replication::UpdateOptions};
 use thiserror::Error;
 
 /// Errors produced by [`KeyedBlobs`].
@@ -47,6 +47,17 @@ impl KeyedBlobs {
         let keys = Hyperbee::from_hypercore(blob_keys)?;
         let blobs = HyperblobsBuilder::default().core(blobs).build()?;
         Ok(Self { keys, blobs })
+    }
+
+    /// Fetch the newest state of the `blobKeys` and `blobs` Hypercores from connected peers,
+    /// returning whether either grew. See [`Peer::update`](crate::Peer::update) for what this does
+    /// and does not guarantee.
+    pub async fn update(&self, options: UpdateOptions) -> Result<bool, HypercoreError> {
+        let (blob_keys_grew, blobs_grew) = tokio::try_join!(
+            self.keys.core().update(options.clone()),
+            self.blobs.core().update(options),
+        )?;
+        Ok(blob_keys_grew || blobs_grew)
     }
 
     fn decode_id(key: &[u8], value: Option<Vec<u8>>) -> Result<PutBlob, KeyedBlobsError> {
@@ -126,7 +137,41 @@ impl KeyedBlobs {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::peer::test::{connect_a_reader, unconnected_writer, update_options_with_timeout};
     use hypercore::{HypercoreBuilder, Storage};
+
+    /// Each core is written on its own, so `Ok(true)` can only have come from asking that core.
+    #[tokio::test]
+    async fn update_asks_the_blob_keys_core() -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        writer.keyed_blobs().keys.put(b"key", Some(b"value")).await?;
+
+        let reader = connect_a_reader(&writer).await?;
+        let grew = reader
+            .keyed_blobs()
+            .update(update_options_with_timeout())
+            .await?;
+        assert!(grew);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_asks_the_blobs_core() -> Result<(), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        writer
+            .keyed_blobs()
+            .blobs
+            .put(b"blob", &PutOptions::default())
+            .await?;
+
+        let reader = connect_a_reader(&writer).await?;
+        let grew = reader
+            .keyed_blobs()
+            .update(update_options_with_timeout())
+            .await?;
+        assert!(grew);
+        Ok(())
+    }
 
     async fn new_keyed_blobs() -> KeyedBlobs {
         let blob_keys = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
