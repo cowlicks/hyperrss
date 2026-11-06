@@ -102,6 +102,47 @@ impl KeyedBlobs {
         }
     }
 
+    /// Get the bytes of the blob `id` from `start` through `inclusive_end`, or to the end of the
+    /// blob if `inclusive_end` is `None` (JS: `getRange`). Takes an id rather than a key, as JS
+    /// does, so a caller serving many ranges of one blob looks it up once with
+    /// [`KeyedBlobs::get_id`].
+    ///
+    /// The range is clamped to the blob, so one running past its end returns fewer bytes, or none.
+    /// Unlike JS, it never reads on into the next blob. An inverted range returns no bytes.
+    ///
+    /// On a reader this can wait indefinitely for a block no peer can supply. There is no timeout
+    /// yet, so wrap the call in one if that matters.
+    pub async fn get_range(
+        &self,
+        id: &PutBlob,
+        start: u64,
+        inclusive_end: Option<u64>,
+    ) -> Result<Vec<u8>, KeyedBlobsError> {
+        let range = Self::range_options(start, inclusive_end);
+        Ok(self.blobs.get(id, &range).await?)
+    }
+
+    /// Stream the same bytes as [`KeyedBlobs::get_range`] one block at a time, so a large range
+    /// can be served without holding all of it in memory. The stream ends after yielding an
+    /// [`Err`].
+    pub fn range_stream(
+        &self,
+        id: &PutBlob,
+        start: u64,
+        inclusive_end: Option<u64>,
+    ) -> impl Stream<Item = Result<Vec<u8>, KeyedBlobsError>> + '_ {
+        let range = Self::range_options(start, inclusive_end);
+        self.blobs.read_stream(id, &range).map(|chunk| Ok(chunk?))
+    }
+
+    fn range_options(start: u64, inclusive_end: Option<u64>) -> GetOptions {
+        GetOptions {
+            start: Some(start),
+            end: inclusive_end,
+            ..Default::default()
+        }
+    }
+
     /// Stream all keys in `blobKeys`, in ascending key order.
     pub async fn key_stream<'a>(
         &self,
@@ -140,11 +181,189 @@ mod test {
     use crate::peer::test::{connect_a_reader, unconnected_writer, update_options_with_timeout};
     use hypercore::{HypercoreBuilder, Storage};
 
+    /// The block size [`KeyedBlobs::put`] chunks at, since it uses [`PutOptions::default`].
+    const BLOCK_SIZE: usize = 64 * 1024;
+    const TWO_AND_A_HALF_BLOCKS: usize = 2 * BLOCK_SIZE + BLOCK_SIZE / 2;
+
+    /// Bytes that differ from their neighbours and don't repeat on a block boundary, so a read
+    /// from the wrong offset can't match by accident.
+    fn patterned_bytes(length: usize) -> Vec<u8> {
+        (0..length).map(|index| (index % 251) as u8).collect()
+    }
+
+    /// Read a range through both [`KeyedBlobs::get_range`] and [`KeyedBlobs::range_stream`],
+    /// require them to agree, and return the bytes.
+    async fn read_range_both_ways(
+        keyed_blobs: &KeyedBlobs,
+        id: &PutBlob,
+        start: u64,
+        inclusive_end: Option<u64>,
+    ) -> Result<Vec<u8>, KeyedBlobsError> {
+        let from_get_range = keyed_blobs.get_range(id, start, inclusive_end).await?;
+        let chunks = stream_chunks(keyed_blobs, id, start, inclusive_end).await?;
+        assert_eq!(from_get_range, chunks.concat());
+        Ok(from_get_range)
+    }
+
+    async fn stream_chunks(
+        keyed_blobs: &KeyedBlobs,
+        id: &PutBlob,
+        start: u64,
+        inclusive_end: Option<u64>,
+    ) -> Result<Vec<Vec<u8>>, KeyedBlobsError> {
+        let mut stream = Box::pin(keyed_blobs.range_stream(id, start, inclusive_end));
+        let mut chunks = vec![];
+        while let Some(chunk) = stream.next().await {
+            chunks.push(chunk?);
+        }
+        Ok(chunks)
+    }
+
+    #[tokio::test]
+    async fn a_range_can_cross_a_block_boundary() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let blob = patterned_bytes(TWO_AND_A_HALF_BLOCKS);
+        let id = keyed_blobs.put(b"key", &blob).await?;
+
+        let start = BLOCK_SIZE - 10;
+        let inclusive_end = BLOCK_SIZE + 9;
+        let bytes =
+            read_range_both_ways(&keyed_blobs, &id, start as u64, Some(inclusive_end as u64))
+                .await?;
+
+        assert_eq!(bytes, blob[start..=inclusive_end]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_range_is_inclusive() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let blob = patterned_bytes(100);
+        let id = keyed_blobs.put(b"key", &blob).await?;
+
+        assert_eq!(
+            read_range_both_ways(&keyed_blobs, &id, 5, Some(5)).await?,
+            blob[5..=5]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_range_with_no_end_reads_to_the_end_of_the_blob() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let blob = patterned_bytes(TWO_AND_A_HALF_BLOCKS);
+        let id = keyed_blobs.put(b"key", &blob).await?;
+
+        let start = BLOCK_SIZE + 1;
+        assert_eq!(
+            read_range_both_ways(&keyed_blobs, &id, start as u64, None).await?,
+            blob[start..]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_range_past_the_end_stops_at_its_own_blob() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let blob = patterned_bytes(100);
+        let id = keyed_blobs.put(b"first", &blob).await?;
+        keyed_blobs.put(b"second", &[255; 100]).await?;
+
+        assert_eq!(
+            read_range_both_ways(&keyed_blobs, &id, 10, Some(1_000)).await?,
+            blob[10..]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_range_is_relative_to_its_own_blob() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        keyed_blobs.put(b"first", &[255; 100]).await?;
+        let blob = patterned_bytes(100);
+        let id = keyed_blobs.put(b"second", &blob).await?;
+
+        assert_eq!(
+            read_range_both_ways(&keyed_blobs, &id, 10, Some(19)).await?,
+            blob[10..=19]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_inverted_range_returns_no_bytes() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let id = keyed_blobs.put(b"key", &patterned_bytes(100)).await?;
+
+        assert!(
+            read_range_both_ways(&keyed_blobs, &id, 10, Some(5))
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    /// What makes the stream worth having: the range arrives a block at a time, trimmed at both
+    /// ends, rather than as one buffer.
+    #[tokio::test]
+    async fn range_stream_yields_one_chunk_per_block() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let id = keyed_blobs
+            .put(b"key", &patterned_bytes(TWO_AND_A_HALF_BLOCKS))
+            .await?;
+
+        let chunk_lengths: Vec<usize> =
+            stream_chunks(&keyed_blobs, &id, 10, Some((2 * BLOCK_SIZE + 9) as u64))
+                .await?
+                .iter()
+                .map(Vec::len)
+                .collect();
+
+        assert_eq!(chunk_lengths, [BLOCK_SIZE - 10, BLOCK_SIZE, 10]);
+        Ok(())
+    }
+
+    /// Small blocks because frames of about 64 KiB and up stall the connection until the
+    /// `uint24le_framing` bug in `../../TODO.md` is fixed.
+    #[tokio::test]
+    async fn a_reader_gets_a_range_over_replication() -> Result<(), Box<dyn std::error::Error>> {
+        const SMALL_BLOCK_SIZE: usize = 1024;
+        let writer = unconnected_writer().await?;
+        let blob = patterned_bytes(10 * SMALL_BLOCK_SIZE + SMALL_BLOCK_SIZE / 2);
+        let small_blocks = PutOptions {
+            block_size: Some(SMALL_BLOCK_SIZE as u64),
+        };
+        let writer_id = writer.keyed_blobs().blobs.put(&blob, &small_blocks).await?;
+        let id_bytes = serde_json::to_vec(&writer_id)?;
+        writer
+            .keyed_blobs()
+            .keys
+            .put(b"key", Some(&id_bytes))
+            .await?;
+
+        let reader = connect_a_reader(&writer).await?;
+        reader.update(update_options_with_timeout()).await?;
+        let id = reader
+            .keyed_blobs()
+            .get_id(b"key")
+            .await?
+            .expect("the writer stored this key before the reader connected");
+
+        let start = SMALL_BLOCK_SIZE - 10;
+        let bytes = read_range_both_ways(reader.keyed_blobs(), &id, start as u64, None).await?;
+        assert_eq!(bytes, blob[start..]);
+        Ok(())
+    }
+
     /// Each core is written on its own, so `Ok(true)` can only have come from asking that core.
     #[tokio::test]
     async fn update_asks_the_blob_keys_core() -> Result<(), Box<dyn std::error::Error>> {
         let writer = unconnected_writer().await?;
-        writer.keyed_blobs().keys.put(b"key", Some(b"value")).await?;
+        writer
+            .keyed_blobs()
+            .keys
+            .put(b"key", Some(b"value"))
+            .await?;
 
         let reader = connect_a_reader(&writer).await?;
         let grew = reader
@@ -228,7 +447,10 @@ mod test {
         let keys_and_blobs = kb.get_keys_and_blobs().await.unwrap();
         assert_eq!(
             keys_and_blobs,
-            vec![(b"a".to_vec(), b"one".to_vec()), (b"b".to_vec(), b"two".to_vec())]
+            vec![
+                (b"a".to_vec(), b"one".to_vec()),
+                (b"b".to_vec(), b"two".to_vec())
+            ]
         );
     }
 }
