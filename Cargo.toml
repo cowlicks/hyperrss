@@ -43,7 +43,9 @@ version = "0.7.2"
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-uint24le_framing = "0.2.0"
+# Not just for tests: this version floor also covers `hyperdht`'s real connections, since cargo
+# resolves one 0.2.x for the whole graph. 0.2.0 stalls on frames of about 64 KiB and up.
+uint24le_framing = "0.2.1"
 # For the in-process bootstrap DHT the swarm integration test and examples run against.
 hyperdht = { path = "../hyperswarm/hdht" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

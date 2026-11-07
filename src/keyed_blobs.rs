@@ -323,23 +323,11 @@ mod test {
         Ok(())
     }
 
-    /// Small blocks because frames of about 64 KiB and up stall the connection until the
-    /// `uint24le_framing` bug in `../../TODO.md` is fixed.
     #[tokio::test]
     async fn a_reader_gets_a_range_over_replication() -> Result<(), Box<dyn std::error::Error>> {
-        const SMALL_BLOCK_SIZE: usize = 1024;
         let writer = unconnected_writer().await?;
-        let blob = patterned_bytes(10 * SMALL_BLOCK_SIZE + SMALL_BLOCK_SIZE / 2);
-        let small_blocks = PutOptions {
-            block_size: Some(SMALL_BLOCK_SIZE as u64),
-        };
-        let writer_id = writer.keyed_blobs().blobs.put(&blob, &small_blocks).await?;
-        let id_bytes = serde_json::to_vec(&writer_id)?;
-        writer
-            .keyed_blobs()
-            .keys
-            .put(b"key", Some(&id_bytes))
-            .await?;
+        let blob = patterned_bytes(TWO_AND_A_HALF_BLOCKS);
+        writer.keyed_blobs().put(b"key", &blob).await?;
 
         let reader = connect_a_reader(&writer).await?;
         reader.update(update_options_with_timeout()).await?;
@@ -349,7 +337,7 @@ mod test {
             .await?
             .expect("the writer stored this key before the reader connected");
 
-        let start = SMALL_BLOCK_SIZE - 10;
+        let start = BLOCK_SIZE - 10;
         let bytes = read_range_both_ways(reader.keyed_blobs(), &id, start as u64, None).await?;
         assert_eq!(bytes, blob[start..]);
         Ok(())
