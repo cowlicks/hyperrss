@@ -25,7 +25,7 @@ use hyperswarm::Topic;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{KeyedBlobs, KeyedBlobsError, OrderedHyperbee, feed::FeedError};
+use crate::{Feed, KeyedBlobs, KeyedBlobsError, feed::FeedError};
 
 /// Errors produced by [`Peer`].
 #[derive(Error, Debug)]
@@ -72,12 +72,6 @@ pub enum PeerError {
     /// a feed item or metadata value.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    /// A write was attempted on a peer that doesn't hold the feed's secret key.
-    #[error("this peer is not a writer: it does not hold the feed's secret key")]
-    NotAWriter,
-    /// No feed key could be derived for the item at this index (by default, it had no `guid`).
-    #[error("the item at index [{0}] has no key")]
-    ItemMissingKey(usize),
     /// A public key in the `keys` entry wasn't validly `base64url`-encoded.
     #[error("error decoding a public key: {0}")]
     KeyEncoding(#[from] data_encoding::DecodeError),
@@ -176,7 +170,7 @@ pub struct Peer {
     keys: PeerKeys,
     keys_core: Hypercore,
     is_writer: bool,
-    feed: OrderedHyperbee,
+    feed: Feed,
     keyed_blobs: KeyedBlobs,
     /// Set only by the `*_with_swarm` constructors; see [`crate::swarm`].
     pub(crate) discovery: Option<crate::swarm::Discovery>,
@@ -269,7 +263,7 @@ impl Peer {
     ) -> Result<Self, PeerError> {
         let feed_key_pair: PartialKeypair = feed_hc.key_pair();
         let is_writer = feed_key_pair.secret.is_some();
-        let feed = OrderedHyperbee::new(Hyperbee::from_hypercore(feed_hc)?);
+        let feed = Feed::new(Hyperbee::from_hypercore(feed_hc)?);
         let keyed_blobs = KeyedBlobs::from_hypercores(blob_keys_hc, blobs_hc)?;
         Ok(Self {
             store,
@@ -334,7 +328,7 @@ impl Peer {
     }
 
     /// The peer's feed.
-    pub fn feed(&self) -> &OrderedHyperbee {
+    pub fn feed(&self) -> &Feed {
         &self.feed
     }
 
@@ -395,8 +389,14 @@ pub(crate) mod test {
         Cipher,
         state_machine::{SecStream, hc_specific::generate_keypair},
     };
+    use serde_json::json;
     use tokio_util::compat::TokioAsyncReadCompatExt;
     use uint24le_framing::Uint24LELengthPrefixedFraming;
+
+    use crate::{
+        Kind, Metadata,
+        feed::test::{item_titled, items_newest_first},
+    };
 
     /// Create a pair of connected in-memory encrypted streams, mirroring
     /// `bee/src/test/replicate.rs`'s helper of the same name.
@@ -494,7 +494,8 @@ pub(crate) mod test {
     async fn update_brings_a_new_reader_up_to_date_on_every_core()
     -> Result<(), Box<dyn std::error::Error>> {
         let writer = unconnected_writer().await?;
-        writer.feed().put_ordered_item(b"hello", b"world").await?;
+        let item = item_titled("hello");
+        writer.feed().append(&item).await?;
         writer
             .keyed_blobs()
             .put(b"picture.png", b"not really a png")
@@ -503,7 +504,7 @@ pub(crate) mod test {
         let reader = connect_a_reader(&writer).await?;
         assert!(reader.update(update_options_with_timeout()).await?);
 
-        assert!(reader.feed().has_key(b"hello").await?);
+        assert!(reader.feed().has_key(item.key()).await?);
         assert_eq!(
             reader.keyed_blobs().get(b"picture.png").await?,
             Some(b"not really a png".to_vec())
@@ -535,7 +536,7 @@ pub(crate) mod test {
     #[tokio::test]
     async fn update_asks_the_feed_core() -> Result<(), Box<dyn std::error::Error>> {
         let writer = unconnected_writer().await?;
-        writer.feed().put_ordered_item(b"hello", b"world").await?;
+        writer.feed().append(&item_titled("hello")).await?;
 
         let reader = connect_a_reader(&writer).await?;
         assert!(reader.update(update_options_with_timeout()).await?);
@@ -560,7 +561,7 @@ pub(crate) mod test {
     async fn update_reports_nothing_new_once_a_reader_has_caught_up()
     -> Result<(), Box<dyn std::error::Error>> {
         let writer = unconnected_writer().await?;
-        writer.feed().put_ordered_item(b"hello", b"world").await?;
+        writer.feed().append(&item_titled("hello")).await?;
 
         let reader = connect_a_reader(&writer).await?;
         reader.update(update_options_with_timeout()).await?;
@@ -583,12 +584,30 @@ pub(crate) mod test {
     async fn writer_and_reader_replicate_a_feed() -> Result<(), Box<dyn std::error::Error>> {
         let (writer, reader) = connected_writer_and_reader().await?;
 
-        writer.feed().put_ordered_item(b"hello", b"world").await?;
+        let item = item_titled("hello");
+        writer.feed().append(&item).await?;
 
         wait_until("the writer's item to replicate", async || {
-            Ok(reader.feed().has_key(b"hello").await?)
+            Ok(reader.feed().has_key(item.key()).await?)
         })
-        .await
+        .await?;
+        assert_eq!(items_newest_first(reader.feed()).await?, [item]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_and_reader_replicate_feed_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        let (writer, reader) = connected_writer_and_reader().await?;
+        let metadata = Metadata::new(Kind::new("test/feed", 1), json!({"title": "A feed"}));
+
+        writer.feed().set_metadata(&metadata).await?;
+
+        wait_until("the writer's metadata to replicate", async || {
+            Ok(reader.feed().metadata().await?.is_some())
+        })
+        .await?;
+        assert_eq!(reader.feed().metadata().await?, Some(metadata));
+        Ok(())
     }
 
     #[tokio::test]

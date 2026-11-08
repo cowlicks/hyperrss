@@ -11,16 +11,14 @@
     clippy::enum_glob_use
 )]
 
-mod const_;
 mod feed;
 mod item;
 mod keyed_blobs;
 mod peer;
 mod swarm;
-mod writer;
 
-pub use feed::{FeedEntry, FeedError, OrderedHyperbee};
-pub use item::{ParsedFeed, RssItem, DEFAULT_KEY_FIELD};
+pub use feed::{Feed, FeedError};
+pub use item::{FeedItem, ItemKey, Kind, Metadata};
 pub use keyed_blobs::{KeyedBlobs, KeyedBlobsError};
 pub use peer::{
     Peer, PeerError, PeerKeys, decode_public_key, encode_public_key, topic_for_keys_core,
@@ -31,4 +29,3 @@ pub use swarm::DiscoveryOptions;
 pub use hyperswarm::{DhtConfig, Swarm, SwarmConfig, Topic};
 // Re-exported because it is the argument of [`Peer::update`].
 pub use hypercore::replication::UpdateOptions;
-pub use writer::NewItem;

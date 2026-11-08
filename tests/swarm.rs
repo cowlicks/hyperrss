@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use corestore::Corestore;
 use futures_lite::StreamExt;
 use hyperdht::adht::Dht;
-use hyperrss::{DhtConfig, DiscoveryOptions, Peer, Swarm, decode_public_key};
+use hyperrss::{
+    DhtConfig, DiscoveryOptions, FeedItem, Kind, Metadata, Peer, Swarm, decode_public_key,
+};
+use serde_json::json;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -70,7 +73,11 @@ async fn a_reader_finds_a_writer_over_the_dht_given_only_its_feed_id() -> Result
         DiscoveryOptions::default(),
     )
     .await?;
-    writer.feed().put_ordered_item(b"hello", b"world").await?;
+    let item = FeedItem::new(
+        Metadata::new(Kind::new("test/item", 1), json!({"title": "hello"})),
+        json!({"body": "world"}),
+    );
+    writer.feed().append(&item).await?;
     // More than one full block, which is a frame bigger than the framing's initial read buffer.
     let picture: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
     writer.keyed_blobs().put(b"picture.png", &picture).await?;
@@ -99,7 +106,7 @@ async fn a_reader_finds_a_writer_over_the_dht_given_only_its_feed_id() -> Result
     // The feed and blob cores were opened after the connection was established, and attach
     // to it automatically.
     until("the feed item to replicate", async || {
-        Ok(reader.feed().has_key(b"hello").await?)
+        Ok(reader.feed().has_key(item.key()).await?)
     })
     .await?;
     until("the blob to replicate", async || {

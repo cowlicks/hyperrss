@@ -15,7 +15,8 @@ use std::{
 };
 
 use corestore::Corestore;
-use hyperrss::{DhtConfig, DiscoveryOptions, Peer, Swarm};
+use hyperrss::{DhtConfig, DiscoveryOptions, FeedItem, Kind, Metadata, Peer, Swarm};
+use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -78,11 +79,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)?
                     .as_secs();
-                let key = format!("item-{n}");
-                peer.feed()
-                    .put_ordered_item(key.as_bytes(), format!("published at {now}").as_bytes())
-                    .await?;
-                println!("appended {key}");
+                let title = format!("item-{n}");
+                let item = FeedItem::new(
+                    Metadata::new(Kind::new("hyperrss/example-item", 1), json!({"title": title})),
+                    json!({"body": format!("published at {now}")}),
+                );
+                peer.feed().append(&item).await?;
+                println!("appended {title}");
                 n += 1;
             }
         }

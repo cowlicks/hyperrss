@@ -1,9 +1,15 @@
-//! Port of [`OrderedHyperbee`] from `js/hyper-rss/peer/src/feed.js`.
+//! A [`Feed`]: a stream of [`FeedItem`]s, built on [`Hyperbee`].
 //!
-//! A key-value store, built on [`Hyperbee`], that preserves insertion order and stores
-//! separate feed-level metadata. Three namespaces (`key`, `order`, `metadata`) live inside one
-//! [`Hyperbee`] via [`Hyperbee::sub`]. `order` maps a zero-padded insertion index to an item's
-//! `key`, since a [`Hyperbee`] is ordered by key bytes, not insertion time.
+//! Three namespaces live inside one [`Hyperbee`] via [`Hyperbee::sub`]:
+//!
+//! - `key` maps an [`ItemKey`] to its item, for getting an item directly.
+//! - `order` maps a position to an [`ItemKey`], since a [`Hyperbee`] is ordered by key bytes, not
+//!   insertion time. Iterating it is iterating the feed.
+//! - `metadata` holds the feed's own [`Metadata`].
+//!
+//! A position is opaque bytes, compared as bytes. Appending uses a big-endian counter, which sorts
+//! numerically. Bytes added to the end of a position sort after it and before the next one, which
+//! is what will let an item go between two others.
 
 use std::sync::Arc;
 
@@ -16,66 +22,67 @@ use hyperbee::{
 use hypercore::{HypercoreError, replication::UpdateOptions};
 use thiserror::Error;
 
-use crate::const_::RSS_METADATA_FIELDS;
+use crate::{FeedItem, ItemKey, Metadata};
 
 const KEY_NAMESPACE: &[u8] = b"key";
 const ORDER_NAMESPACE: &[u8] = b"order";
 const METADATA_NAMESPACE: &[u8] = b"metadata";
+/// Where the feed's [`Metadata`] is stored, within the `metadata` namespace.
+const FEED_METADATA_KEY: &[u8] = b"feed";
 
-/// Errors produced by [`OrderedHyperbee`].
+/// Errors produced by [`Feed`].
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum FeedError {
     /// An error from the underlying [`Hyperbee`].
     #[error("error from hyperbee: {0}")]
     Hyperbee(#[from] HyperbeeError),
-    /// An error building a [`hyperbee::traverse::TraverseConfig`].
-    #[error("error building traverse config: {0}")]
+    /// An error building a traversal over the `order` namespace.
+    #[error("error building order traversal: {0}")]
     TraverseConfigBuilder(#[from] TraverseConfigBuilderError),
-    /// An `order` namespace key was not a valid zero-padded decimal index.
-    #[error("order key {0:?} is not a valid order index")]
+    /// An item or the feed's metadata could not be encoded or decoded.
+    #[error("error encoding or decoding feed data: {0}")]
+    Encoding(#[from] serde_json::Error),
+    /// An `order` namespace key was too short to be a position.
+    #[error("order key {0:?} is not a valid position")]
     InvalidOrderKey(Vec<u8>),
     /// An `order` namespace entry had no associated item key.
-    #[error("order entry at index [{0}] has no associated item key")]
-    MissingOrderValue(u64),
+    #[error("order entry at position {0:?} has no associated item key")]
+    MissingOrderValue(Vec<u8>),
+    /// An `order` namespace entry held something other than an [`ItemKey`].
+    #[error("order entry held {0:?}, which is not an item key")]
+    InvalidItemKey(Vec<u8>),
     /// An `order` namespace entry pointed at a key missing from the `key` namespace.
-    #[error("order entry pointed at key {0:?} which is missing from the key namespace")]
-    MissingKeyEntry(Vec<u8>),
+    #[error("order entry pointed at item {0}, which is missing from the key namespace")]
+    MissingKeyEntry(ItemKey),
+    /// A `key` namespace entry had no value.
+    #[error("item {0} has no value")]
+    MissingItemValue(ItemKey),
 }
 
-/// A single entry read from [`OrderedHyperbee::get_feed_stream`].
-#[derive(Clone, Debug)]
-pub struct FeedEntry {
-    /// Index of the block, within the underlying Hypercore, where this entry's value is stored.
-    pub seq: u64,
-    /// The item's key (the hash used to dedupe and order it).
-    pub key: Vec<u8>,
-    /// The item's value.
-    pub value: Option<Vec<u8>>,
-    /// Position of this entry in insertion order (`0` is the first item ever inserted).
-    pub order_index: u64,
+/// The position of the `index`th appended item.
+fn position_from_index(index: u64) -> [u8; 8] {
+    index.to_be_bytes()
 }
 
-fn order_string_from_number(n: u64) -> Vec<u8> {
-    format!("{n:06}").into_bytes()
+/// The append counter a position was built from.
+fn index_from_position(position: &[u8]) -> Result<u64, FeedError> {
+    position
+        .first_chunk()
+        .copied()
+        .map(u64::from_be_bytes)
+        .ok_or_else(|| FeedError::InvalidOrderKey(position.to_vec()))
 }
 
-fn number_from_order_string(bytes: &[u8]) -> Result<u64, FeedError> {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| FeedError::InvalidOrderKey(bytes.to_vec()))
-}
-
-/// A key value store that preserves insertion order, with separate storage for feed-level
-/// metadata. See the [module docs](self) for how this is laid out on top of [`Hyperbee`].
+/// A stream of [`FeedItem`]s with [`Metadata`] of its own. See the [module docs](self) for how
+/// this is laid out on top of [`Hyperbee`].
 #[derive(Debug)]
-pub struct OrderedHyperbee {
+pub struct Feed {
     bee: Hyperbee,
 }
 
-impl OrderedHyperbee {
-    /// Wrap a [`Hyperbee`] as an [`OrderedHyperbee`].
+impl Feed {
+    /// Wrap a [`Hyperbee`] as a [`Feed`].
     pub fn new(bee: Hyperbee) -> Self {
         Self { bee }
     }
@@ -103,169 +110,263 @@ impl OrderedHyperbee {
         self.bee.sub(METADATA_NAMESPACE, PrefixedConfig::default())
     }
 
-    /// Whether `key` is already present in the feed.
-    pub async fn has_key(&self, key: &[u8]) -> Result<bool, FeedError> {
-        Ok(self.key_sub().get(key).await?.is_some())
+    /// Whether the feed holds an item with this `key`.
+    pub async fn has_key(&self, key: ItemKey) -> Result<bool, FeedError> {
+        Ok(self.key_sub().get(key.as_bytes()).await?.is_some())
     }
 
-    /// The next insertion index to use, one greater than the highest index currently stored, or
-    /// `0` if the feed is empty.
-    pub async fn get_next_highest(&self) -> Result<u64, FeedError> {
+    /// The position after the newest item.
+    async fn next_position(&self) -> Result<[u8; 8], FeedError> {
         let conf = TraverseConfigBuilder::default().reversed(true).build()?;
         let mut stream = Box::pin(self.order_sub().traverse(&conf).await?);
-        match stream.next().await {
-            None => Ok(0),
-            Some(kv) => Ok(number_from_order_string(&kv?.key)? + 1),
-        }
+        Ok(position_from_index(match stream.next().await {
+            None => 0,
+            Some(kv) => index_from_position(&kv?.key)? + 1,
+        }))
     }
 
-    async fn put_next_in_order(&self, item_key: &[u8]) -> Result<(), FeedError> {
-        let highest = self.get_next_highest().await?;
-        let order_key = order_string_from_number(highest);
-        self.order_sub().put(&order_key, Some(item_key)).await?;
+    /// Add `item` to the end of the feed.
+    pub async fn append(&self, item: &FeedItem) -> Result<(), FeedError> {
+        let position = self.next_position().await?;
+        let key = item.key();
+        // The item goes first: a crash between these leaves an item the feed doesn't list, where
+        // the other order would leave a listed item that fails every read.
+        self.key_sub()
+            .put(key.as_bytes(), Some(&serde_json::to_vec(item)?))
+            .await?;
+        self.order_sub()
+            .put(&position, Some(key.as_bytes()))
+            .await?;
         Ok(())
     }
 
-    /// Insert `value` under `key`, and record `key` as the next item in insertion order.
-    pub async fn put_ordered_item(&self, key: &[u8], value: &[u8]) -> Result<(), FeedError> {
-        self.put_next_in_order(key).await?;
-        self.key_sub().put(key, Some(value)).await?;
-        Ok(())
-    }
-
-    /// Stream the feed in reverse insertion order (newest first).
-    pub async fn get_feed_stream<'a>(
+    /// Stream the feed from its newest item to its oldest.
+    pub async fn newest_first<'a>(
         &self,
-    ) -> Result<impl Stream<Item = Result<FeedEntry, FeedError>> + 'a, FeedError> {
+    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + 'a, FeedError> {
         let conf = TraverseConfigBuilder::default().reversed(true).build()?;
         let order_stream = self.order_sub().traverse(&conf).await?;
         let key_sub = Arc::new(self.key_sub());
-        Ok(order_stream.then(move |item| {
+        Ok(order_stream.then(move |order_entry| {
             let key_sub = key_sub.clone();
             async move {
-                let kv = item?;
-                let order_index = number_from_order_string(&kv.key)?;
-                let item_key = kv.value.ok_or(FeedError::MissingOrderValue(order_index))?;
-                let (seq, value) = key_sub
-                    .get(&item_key)
+                let order_entry = order_entry?;
+                let key_bytes = order_entry
+                    .value
+                    .ok_or(FeedError::MissingOrderValue(order_entry.key))?;
+                let key = ItemKey::from_bytes(&key_bytes)
+                    .ok_or_else(|| FeedError::InvalidItemKey(key_bytes.clone()))?;
+                let (_, value) = key_sub
+                    .get(&key_bytes)
                     .await?
-                    .ok_or_else(|| FeedError::MissingKeyEntry(item_key.clone()))?;
-                Ok(FeedEntry {
-                    seq,
-                    key: item_key,
-                    value,
-                    order_index,
-                })
+                    .ok_or(FeedError::MissingKeyEntry(key))?;
+                let value = value.ok_or(FeedError::MissingItemValue(key))?;
+                Ok(serde_json::from_slice(&value)?)
             }
         }))
     }
 
-    /// Unconditionally set a feed-level metadata field.
-    pub async fn put_metadata(&self, key: &[u8], value: &[u8]) -> Result<(), FeedError> {
-        self.metadata_sub().put(key, Some(value)).await?;
+    /// Set the feed's [`Metadata`], replacing any already set.
+    pub async fn set_metadata(&self, metadata: &Metadata) -> Result<(), FeedError> {
+        let encoded = serde_json::to_vec(metadata)?;
+        self.metadata_sub()
+            .put(FEED_METADATA_KEY, Some(&encoded))
+            .await?;
         Ok(())
     }
 
-    /// Set a feed-level metadata field only if it is unset or its value would change. Returns
-    /// whether a new value was written.
-    pub async fn maybe_update_metadata(&self, key: &[u8], value: &[u8]) -> Result<bool, FeedError> {
-        let (_, new_seq) = self
-            .metadata_sub()
-            .put_compare_and_swap(key, Some(value), |prev, next| match prev {
-                None => true,
-                Some(prev) => prev.value.as_deref() != next.value.as_deref(),
-            })
-            .await?;
-        Ok(new_seq.is_some())
-    }
-
-    /// Get the value of a feed-level metadata field.
-    pub async fn get_metadata_value(&self, key: &[u8]) -> Result<Option<Vec<u8>>, FeedError> {
-        Ok(self.metadata_sub().get(key).await?.and_then(|(_, v)| v))
-    }
-
-    /// Get all feed-level metadata fields named in [`RSS_METADATA_FIELDS`].
-    pub async fn get_metadata(&self) -> Result<Vec<(&'static str, Option<Vec<u8>>)>, FeedError> {
-        let mut out = Vec::with_capacity(RSS_METADATA_FIELDS.len());
-        for field in RSS_METADATA_FIELDS {
-            let value = self.get_metadata_value(field.as_bytes()).await?;
-            out.push((field, value));
+    /// The feed's [`Metadata`], if it has been set.
+    pub async fn metadata(&self) -> Result<Option<Metadata>, FeedError> {
+        let stored = self.metadata_sub().get(FEED_METADATA_KEY).await?;
+        match stored.and_then(|(_, value)| value) {
+            None => Ok(None),
+            Some(encoded) => Ok(Some(serde_json::from_slice(&encoded)?)),
         }
-        Ok(out)
     }
 }
 
 #[cfg(test)]
-mod test {
-    use super::*;
-    use futures_lite::StreamExt;
+pub(crate) mod test {
+    use serde_json::json;
 
-    async fn new_feed() -> OrderedHyperbee {
-        OrderedHyperbee::new(
+    use super::*;
+    use crate::Kind;
+
+    async fn new_feed() -> Feed {
+        Feed::new(
             Hyperbee::from_ram()
                 .await
                 .expect("build in-memory Hyperbee"),
         )
     }
 
-    /// Port of the JS test "OrderedHyperbee is ordered" from
-    /// `js/hyper-rss/peer/src/test.js`.
-    #[tokio::test]
-    async fn ordered_hyperbee_is_ordered() {
-        let feed = new_feed().await;
+    /// An item of a kind that only exists for tests, with `title` as its title.
+    pub(crate) fn item_titled(title: &str) -> FeedItem {
+        FeedItem::new(
+            Metadata::new(Kind::new("test/item", 1), json!({"title": title})),
+            json!({"body": format!("the body of {title}")}),
+        )
+    }
 
-        feed.put_ordered_item(b"100", b"hundred").await.unwrap();
-        feed.put_ordered_item(b"001", b"one").await.unwrap();
-        feed.put_ordered_item(b"010", b"ten").await.unwrap();
+    pub(crate) async fn items_newest_first(feed: &Feed) -> Result<Vec<FeedItem>, FeedError> {
+        let mut stream = Box::pin(feed.newest_first().await?);
+        let mut items = vec![];
+        while let Some(item) = stream.next().await {
+            items.push(item?);
+        }
+        Ok(items)
+    }
 
-        let mut stream = Box::pin(feed.get_feed_stream().await.unwrap());
-
-        let entry = stream.next().await.unwrap().unwrap();
-        assert_eq!(entry.order_index, 2);
-        assert_eq!(entry.key, b"010");
-        assert_eq!(entry.value.as_deref(), Some(&b"ten"[..]));
-
-        let entry = stream.next().await.unwrap().unwrap();
-        assert_eq!(entry.order_index, 1);
-        assert_eq!(entry.key, b"001");
-        assert_eq!(entry.value.as_deref(), Some(&b"one"[..]));
-
-        let entry = stream.next().await.unwrap().unwrap();
-        assert_eq!(entry.order_index, 0);
-        assert_eq!(entry.key, b"100");
-        assert_eq!(entry.value.as_deref(), Some(&b"hundred"[..]));
-
-        assert!(stream.next().await.is_none());
+    /// Point the append counter at `index`, as if that many items had been appended.
+    async fn skip_to_index(feed: &Feed, index: u64) -> Result<(), FeedError> {
+        let placeholder = item_titled("placeholder");
+        feed.key_sub()
+            .put(
+                placeholder.key().as_bytes(),
+                Some(&serde_json::to_vec(&placeholder)?),
+            )
+            .await?;
+        feed.order_sub()
+            .put(
+                &position_from_index(index),
+                Some(placeholder.key().as_bytes()),
+            )
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn has_key_reports_presence() {
+    async fn items_stream_newest_first() -> Result<(), FeedError> {
         let feed = new_feed().await;
-
-        assert!(!feed.has_key(b"missing").await.unwrap());
-
-        feed.put_ordered_item(b"present", b"value").await.unwrap();
-        assert!(feed.has_key(b"present").await.unwrap());
-        assert!(!feed.has_key(b"missing").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn maybe_update_metadata_is_a_no_op_for_unchanged_values() {
-        let feed = new_feed().await;
-
-        let wrote = feed.maybe_update_metadata(b"title", b"a").await.unwrap();
-        assert!(wrote);
-        let version_after_first_write = feed.version();
-
-        let wrote_again = feed.maybe_update_metadata(b"title", b"a").await.unwrap();
-        assert!(!wrote_again);
-        assert_eq!(feed.version(), version_after_first_write);
-
-        let wrote_changed = feed.maybe_update_metadata(b"title", b"b").await.unwrap();
-        assert!(wrote_changed);
-        assert_eq!(
-            feed.get_metadata_value(b"title").await.unwrap().as_deref(),
-            Some(&b"b"[..])
+        let (first, second, third) = (
+            item_titled("first"),
+            item_titled("second"),
+            item_titled("third"),
         );
+
+        for item in [&first, &second, &third] {
+            feed.append(item).await?;
+        }
+
+        assert_eq!(items_newest_first(&feed).await?, [third, second, first]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_feed_streams_nothing() -> Result<(), FeedError> {
+        assert!(items_newest_first(&new_feed().await).await?.is_empty());
+        Ok(())
+    }
+
+    /// Decimal order keys sorted `1000000` before `999999`.
+    #[tokio::test]
+    async fn order_survives_a_million_items() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        skip_to_index(&feed, 999_998).await?;
+        let (before, after) = (item_titled("999,999"), item_titled("1,000,000"));
+
+        feed.append(&before).await?;
+        feed.append(&after).await?;
+
+        let items = items_newest_first(&feed).await?;
+        assert_eq!(items[..2], [after, before]);
+        Ok(())
+    }
+
+    /// Positions are raw bytes, so they contain the namespace separator and need carrying.
+    #[tokio::test]
+    async fn order_survives_a_carry_between_position_bytes() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        skip_to_index(&feed, 254).await?;
+        let (at_255, at_256, at_257) = (item_titled("255"), item_titled("256"), item_titled("257"));
+
+        for item in [&at_255, &at_256, &at_257] {
+            feed.append(item).await?;
+        }
+
+        assert_eq!(
+            items_newest_first(&feed).await?[..3],
+            [at_257, at_256, at_255]
+        );
+        Ok(())
+    }
+
+    /// Positions are compared as bytes, so bytes added to one must land before the next.
+    #[test]
+    fn a_longer_position_sorts_between_its_neighbours() -> Result<(), FeedError> {
+        let position = position_from_index(7);
+        let extended = [&position[..], &[0x80]].concat();
+
+        assert!(position.as_slice() < extended.as_slice());
+        assert!(extended.as_slice() < position_from_index(8).as_slice());
+        assert_eq!(index_from_position(&extended)?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_position_is_rejected() {
+        assert!(matches!(
+            index_from_position(b"short"),
+            Err(FeedError::InvalidOrderKey(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn has_key_reports_presence() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let (present, absent) = (item_titled("present"), item_titled("absent"));
+
+        feed.append(&present).await?;
+
+        assert!(feed.has_key(present.key()).await?);
+        assert!(!feed.has_key(absent.key()).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_order_entry_with_no_item_is_an_error() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let missing = item_titled("never stored");
+        feed.order_sub()
+            .put(&position_from_index(0), Some(missing.key().as_bytes()))
+            .await?;
+
+        assert!(matches!(
+            items_newest_first(&feed).await,
+            Err(FeedError::MissingKeyEntry(key)) if key == missing.key()
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_is_unset_until_it_is_set() -> Result<(), FeedError> {
+        assert_eq!(new_feed().await.metadata().await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_metadata_replaces_the_old_metadata() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let old = Metadata::new(Kind::new("test/feed", 1), json!({"title": "old"}));
+        let new = Metadata::new(Kind::new("test/other-feed", 2), json!({"title": "new"}));
+
+        feed.set_metadata(&old).await?;
+        feed.set_metadata(&new).await?;
+
+        assert_eq!(feed.metadata().await?, Some(new));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_does_not_show_up_as_an_item() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let item = item_titled("the only item");
+        feed.set_metadata(&Metadata::new(Kind::new("test/feed", 1), json!({})))
+            .await?;
+
+        feed.append(&item).await?;
+
+        assert_eq!(items_newest_first(&feed).await?, [item]);
+        Ok(())
     }
 }

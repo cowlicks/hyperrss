@@ -86,26 +86,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     loop {
         // Newest first, so take everything and re-print only what is new.
         let mut entries = Vec::new();
-        if let Ok(stream) = peer.feed().get_feed_stream().await {
+        if let Ok(stream) = peer.feed().newest_first().await {
             let mut stream = Box::pin(stream);
             // Mid-replication reads fail rather than reporting absence, so stop at the first
             // error and let the next pass pick the rest up.
-            while let Some(Ok(entry)) = stream.next().await {
-                entries.push(entry);
+            while let Some(Ok(item)) = stream.next().await {
+                entries.push(item);
             }
         }
 
         if entries.len() > seen {
-            for entry in entries.iter().take(entries.len() - seen).rev() {
-                println!(
-                    "{}: {}",
-                    String::from_utf8_lossy(&entry.key),
-                    entry
-                        .value
-                        .as_deref()
-                        .map(String::from_utf8_lossy)
-                        .unwrap_or_default()
-                );
+            for item in entries.iter().take(entries.len() - seen).rev() {
+                println!("{}: {}", item.metadata.data["title"], item.data["body"]);
             }
             seen = entries.len();
         }

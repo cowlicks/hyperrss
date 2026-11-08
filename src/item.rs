@@ -1,249 +1,167 @@
-//! The feed-item model shared by the writer methods and, later, the RSS ingestion pipeline.
+//! The general shape of a feed and its items.
 //!
-//! JS stores each item as `JSON.stringify(handled)` (`writer.js`'s `addNewItems`), where
-//! `handled` is the whole `rss-parser` item object with its media URLs rewritten — every field
-//! the parser produced is preserved, not just the ones hyper-rss knows about. [`RssItem`] keeps
-//! that property by being a JSON object rather than a fixed struct, so an item round-trips
-//! through the feed unchanged and stays readable by the JS aggregator.
+//! A [`Feed`](crate::Feed) and each [`FeedItem`] describe themselves with a [`Metadata`], whose
+//! [`Kind`] says what they are and how to read their data. Nothing here is specific to any kind of
+//! content: a `Kind` decides what "author" or "published" mean, or whether they exist at all, so
+//! that a feed of podcasts and a feed of something nobody has thought of yet look the same here.
 //!
-//! Nothing here fetches or parses anything: an [`RssItem`] is whatever produced it (a test, an
-//! RSS parser, another peer's feed), which is what lets the writer methods work without an HTTP
-//! client.
+//! How to treat a kind it doesn't know about is up to each client.
+//!
+//! # Conventions across kinds
+//!
+//! A kind can define its data however it likes, but following these lets a client do something
+//! useful with kinds it doesn't know:
+//!
+//! - `metadata.data.title`: a string, the human readable title.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
+use uuid::Uuid;
 
-/// The item field used as the feed key by default, matching JS's
-/// `defaultRssItemHasher = ({ guid }) => guid` (`items.js`).
-pub const DEFAULT_KEY_FIELD: &str = "guid";
+/// What a feed or item is, which decides the shape of its data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kind {
+    /// The kind's name. Prefix it with something that identifies who defines it, like
+    /// `hyperrss/example-item`, since two publishers could otherwise pick the same name.
+    pub name: String,
+    /// Bumped for breaking changes to the kind's data. Adding an optional field isn't breaking,
+    /// because readers ignore fields they don't know.
+    pub version: u32,
+}
 
-/// The item field holding the enclosure object (`{ url, length, type }`).
-const ENCLOSURE_FIELD: &str = "enclosure";
+impl Kind {
+    /// A [`Kind`] with the given `name` and `version`.
+    pub fn new(name: impl Into<String>, version: u32) -> Self {
+        Self {
+            name: name.into(),
+            version,
+        }
+    }
+}
 
-/// The field, within an enclosure object, holding its URL.
-const URL_FIELD: &str = "url";
+/// Describes a feed or item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metadata {
+    /// What this describes. Decides the shape of [`Metadata::data`].
+    pub kind: Kind,
+    /// The metadata itself, in the shape `kind` defines.
+    pub data: Value,
+}
 
-/// The item field holding the item's HTML body.
-const CONTENT_FIELD: &str = "content";
+impl Metadata {
+    /// [`Metadata`] of the given `kind`.
+    pub fn new(kind: Kind, data: Value) -> Self {
+        Self { kind, data }
+    }
+}
 
-/// A single feed item, as a JSON object.
-///
-/// See the [module docs](self) for why this is an open JSON object rather than a fixed struct.
-/// It serializes and deserializes as the bare object, so `serde_json::to_vec(&item)` produces
-/// exactly what JS's `JSON.stringify(item)` would.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Identifies a [`FeedItem`] within its feed. It is random, and never changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct RssItem(Map<String, Value>);
+pub struct ItemKey(Uuid);
 
-impl RssItem {
-    /// An item with no fields.
-    pub fn new() -> Self {
-        Self(Map::new())
+impl ItemKey {
+    fn random() -> Self {
+        Self(Uuid::new_v4())
     }
 
-    /// The item's fields.
-    pub fn fields(&self) -> &Map<String, Value> {
-        &self.0
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
     }
 
-    /// The item's fields, mutably.
-    pub fn fields_mut(&mut self) -> &mut Map<String, Value> {
-        &mut self.0
-    }
-
-    /// The value of one field.
-    pub fn get(&self, field: &str) -> Option<&Value> {
-        self.0.get(field)
-    }
-
-    /// Set one field, returning the value it replaced.
-    pub fn insert(&mut self, field: impl Into<String>, value: Value) -> Option<Value> {
-        self.0.insert(field.into(), value)
-    }
-
-    /// The value of one field, as a string (`None` if absent or not a JSON string).
-    fn get_str(&self, field: &str) -> Option<&str> {
-        self.0.get(field)?.as_str()
-    }
-
-    /// The item's `guid` — the default feed key. See [`DEFAULT_KEY_FIELD`].
-    pub fn guid(&self) -> Option<&str> {
-        self.get_str(DEFAULT_KEY_FIELD)
-    }
-
-    /// The key this item is stored under: its [`guid`](Self::guid) as bytes.
-    ///
-    /// `None` when the item has no `guid`, or it isn't a string. JS silently turns that case into
-    /// an `undefined` key; the writer methods reject it instead. Callers keying off a different
-    /// field should use [`Peer::get_missing_with`](crate::Peer::get_missing_with).
-    pub fn default_key(&self) -> Option<&[u8]> {
-        self.guid().map(str::as_bytes)
-    }
-
-    /// The item's HTML body (JS `item.content`, the field `itemImgHandler` rewrites `<img src>`
-    /// within).
-    pub fn content(&self) -> Option<&str> {
-        self.get_str(CONTENT_FIELD)
-    }
-
-    /// Set the item's HTML body.
-    pub fn set_content(&mut self, content: impl Into<String>) {
-        self.insert(CONTENT_FIELD, Value::String(content.into()));
-    }
-
-    /// The item's enclosure URL (the podcast/audio/video attachment), if it has an enclosure.
-    pub fn enclosure_url(&self) -> Option<&str> {
-        self.0.get(ENCLOSURE_FIELD)?.get(URL_FIELD)?.as_str()
-    }
-
-    /// Point the item's enclosure at `url`, returning whether there was an enclosure to rewrite.
-    ///
-    /// Mirrors JS `itemEnclosureHandler` (`items.js`), which leaves an item with no enclosure
-    /// untouched rather than creating one.
-    pub fn set_enclosure_url(&mut self, url: impl Into<String>) -> bool {
-        let Some(enclosure) = self.0.get_mut(ENCLOSURE_FIELD).and_then(Value::as_object_mut) else {
-            return false;
-        };
-        enclosure.insert(URL_FIELD.to_string(), Value::String(url.into()));
-        true
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Uuid::from_slice(bytes).ok().map(Self)
     }
 }
 
-impl From<Map<String, Value>> for RssItem {
-    fn from(fields: Map<String, Value>) -> Self {
-        Self(fields)
+impl std::fmt::Display for ItemKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 
-impl From<RssItem> for Map<String, Value> {
-    fn from(item: RssItem) -> Self {
-        item.0
-    }
+/// A single item in a [`Feed`](crate::Feed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedItem {
+    key: ItemKey,
+    /// Describes this item. Its [`Kind`] also decides the shape of [`FeedItem::data`].
+    pub metadata: Metadata,
+    /// The item's content, in the shape its kind defines. Large or binary content belongs in
+    /// [`KeyedBlobs`](crate::KeyedBlobs), referenced from here.
+    pub data: Value,
 }
 
-/// A parsed feed: its feed-level fields plus its items.
-///
-/// This is the input to [`Peer::update_feed`](crate::Peer::update_feed), and the type the RSS
-/// ingestion pipeline will eventually produce. It deliberately says nothing about where the feed
-/// came from.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParsedFeed {
-    /// Feed-level fields (`title`, `description`, `pubDate`, `lastBuildDate`, ...).
-    #[serde(flatten)]
-    fields: Map<String, Value>,
-    /// The feed's items, newest first.
-    #[serde(default)]
-    items: Vec<RssItem>,
-}
-
-impl ParsedFeed {
-    /// A feed with the given feed-level fields and items.
-    ///
-    /// `items` must be ordered newest first — see [`Self::items`].
-    pub fn new(fields: Map<String, Value>, items: Vec<RssItem>) -> Self {
-        Self { fields, items }
+impl FeedItem {
+    /// A new item, with a new random [`ItemKey`].
+    pub fn new(metadata: Metadata, data: Value) -> Self {
+        Self {
+            key: ItemKey::random(),
+            metadata,
+            data,
+        }
     }
 
-    /// A feed with items but no feed-level metadata.
-    pub fn from_items(items: Vec<RssItem>) -> Self {
-        Self::new(Map::new(), items)
-    }
-
-    /// The feed-level fields.
-    pub fn fields(&self) -> &Map<String, Value> {
-        &self.fields
-    }
-
-    /// The value of one feed-level field.
-    pub fn field(&self, name: &str) -> Option<&Value> {
-        self.fields.get(name)
-    }
-
-    /// Set one feed-level field, returning the value it replaced.
-    pub fn insert_field(&mut self, name: impl Into<String>, value: Value) -> Option<Value> {
-        self.fields.insert(name.into(), value)
-    }
-
-    /// The feed's items, **newest first**.
-    ///
-    /// This is the order `rss-parser` produces, and the reason
-    /// [`Peer::get_missing`](crate::Peer::get_missing) iterates in reverse: items must be appended
-    /// to the feed oldest first so that insertion order matches publication order.
-    pub fn items(&self) -> &[RssItem] {
-        &self.items
-    }
-
-    /// The feed's items, mutably.
-    pub fn items_mut(&mut self) -> &mut Vec<RssItem> {
-        &mut self.items
+    /// This item's key.
+    pub fn key(&self) -> ItemKey {
+        self.key
     }
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
     use serde_json::json;
 
-    fn item(value: Value) -> RssItem {
-        serde_json::from_value(value).expect("an object deserializes as an RssItem")
+    use super::*;
+
+    fn item() -> FeedItem {
+        FeedItem::new(
+            Metadata::new(
+                Kind::new("test/note", 2),
+                json!({"title": "Hello", "anything": ["the", "kind", "wants"]}),
+            ),
+            json!({"body": "world"}),
+        )
     }
 
     #[test]
-    fn an_item_round_trips_every_field() {
-        let original = json!({
-            "guid": "abc",
-            "title": "A post",
-            "unknownFieldHyperRssNeverHeardOf": [1, 2, 3],
-        });
-        let item = item(original.clone());
-        assert_eq!(item.guid(), Some("abc"));
+    fn new_items_get_different_keys() {
+        assert_ne!(item().key(), item().key());
+    }
+
+    #[test]
+    fn an_item_key_round_trips_through_its_bytes() {
+        let key = item().key();
+        assert_eq!(ItemKey::from_bytes(key.as_bytes()), Some(key));
+    }
+
+    #[test]
+    fn a_wrong_length_item_key_is_rejected() {
+        assert_eq!(ItemKey::from_bytes(b"too short"), None);
+    }
+
+    /// This is the stored format, so changing it breaks every existing feed.
+    #[test]
+    fn an_item_serializes_to_the_documented_shape() -> Result<(), serde_json::Error> {
+        let item = item();
         assert_eq!(
-            serde_json::to_value(&item).unwrap(),
-            original,
-            "serializing must reproduce the input object exactly, so the JS aggregator can read it"
+            serde_json::to_value(&item)?,
+            json!({
+                "key": item.key().to_string(),
+                "metadata": {
+                    "kind": {"name": "test/note", "version": 2},
+                    "data": {"title": "Hello", "anything": ["the", "kind", "wants"]},
+                },
+                "data": {"body": "world"},
+            })
         );
+        Ok(())
     }
 
     #[test]
-    fn default_key_is_the_guid() {
-        assert_eq!(item(json!({"guid": "abc"})).default_key(), Some(&b"abc"[..]));
-        assert_eq!(item(json!({"title": "no guid"})).default_key(), None);
-        assert_eq!(
-            item(json!({"guid": 7})).default_key(),
-            None,
-            "a non-string guid has no byte key"
-        );
-    }
-
-    #[test]
-    fn set_enclosure_url_rewrites_only_an_existing_enclosure() {
-        let mut with = item(json!({
-            "guid": "a",
-            "enclosure": {"url": "https://example.com/ep.mp3", "type": "audio/mpeg"},
-        }));
-        assert!(with.set_enclosure_url("hash.mp3"));
-        assert_eq!(with.enclosure_url(), Some("hash.mp3"));
-        assert_eq!(
-            with.get("enclosure").unwrap().get("type").unwrap(),
-            "audio/mpeg",
-            "rewriting the URL must not drop the enclosure's other fields"
-        );
-
-        let mut without = item(json!({"guid": "a"}));
-        assert!(!without.set_enclosure_url("hash.mp3"));
-        assert_eq!(without.get("enclosure"), None);
-    }
-
-    #[test]
-    fn a_parsed_feed_keeps_feed_level_fields_beside_its_items() {
-        let feed: ParsedFeed = serde_json::from_value(json!({
-            "title": "My feed",
-            "lastBuildDate": "Mon, 01 Jan 2024 00:00:00 GMT",
-            "items": [{"guid": "b"}, {"guid": "a"}],
-        }))
-        .unwrap();
-        assert_eq!(feed.field("title").unwrap(), "My feed");
-        assert_eq!(feed.items().len(), 2);
-        assert_eq!(feed.items()[0].guid(), Some("b"), "items are newest first");
+    fn an_item_round_trips_through_json() -> Result<(), serde_json::Error> {
+        let item = item();
+        let decoded: FeedItem = serde_json::from_slice(&serde_json::to_vec(&item)?)?;
+        assert_eq!(decoded, item);
+        Ok(())
     }
 }
