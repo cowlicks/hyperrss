@@ -21,6 +21,8 @@ default-features = false
 
 [patch.crates-io]
 hypercore = { path = "../core" }
+# Same udx as the hyperswarm workspace, which patches in the local checkout.
+udx = { path = "../async-udx" }
 
 [dependencies.hypercore]
 version = "0.17.0-alpha.1"

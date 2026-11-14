@@ -135,10 +135,8 @@ impl Discovery {
 /// Start driving `swarm`, replicating `store` over everything it connects to, and join
 /// `topic`.
 fn start_discovery(store: &Corestore, swarm: Swarm, topic: Topic, join: JoinOpts) -> Discovery {
-    // The driver goes first, deliberately. `SwarmInner` latches the first waker it is ever
-    // polled with and never replaces it, so whichever task polls first receives every later
-    // `maybe_wake`. If a short-lived `flush()` future won that race and was then dropped,
-    // the wakes would go to a finished task.
+    // Keeps the swarm running once `flush()` returns. The swarm wakes every task that polls it,
+    // so the order the driver and `flush()` start in does not matter.
     let mut driving = swarm.clone();
     let driver = tokio::spawn(async move { while driving.next().await.is_some() {} });
 
