@@ -5,7 +5,7 @@
 //! `add_bootstrap_node` makes the config's bootstrap list non-empty, and `hyperdht` consults
 //! the public `DEFAULT_BOOTSTRAP` list only when that list is empty.
 //!
-//! Modelled on `hyperswarm/swarm/tests/integration.rs`'s `replicate_with_hypercore`, which
+//! Modelled on `swarm/swarm/tests/integration.rs`'s `replicate_with_hypercore`, which
 //! does the same for a single hypercore.
 
 use std::time::{Duration, Instant};

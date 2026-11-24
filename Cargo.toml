@@ -30,13 +30,13 @@ default-features = false
 features = ["sparse", "replication"]
 
 [dependencies.corestore]
-path = "../corestore"
+path = "../store"
 
 [dependencies.hyperblobs]
 path = "../blobs"
 
 [dependencies.hyperswarm]
-path = "../hyperswarm/swarm"
+path = "../swarm/swarm"
 
 # For `discovery_key`: the swarm topic a feed is announced under. Same registry version
 # `core` and `corestore` resolve, so it is the same crate instance.
@@ -50,5 +50,5 @@ tokio-util = { version = "0.7", features = ["compat"] }
 # resolves one 0.2.x for the whole graph. 0.2.0 stalls on frames of about 64 KiB and up.
 uint24le_framing = "0.2.1"
 # For the in-process bootstrap DHT the swarm integration test and examples run against.
-hyperdht = { path = "../hyperswarm/hdht" }
+hyperdht = { path = "../swarm/hdht" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
