@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 use corestore::Corestore;
 use hyperbee::Hyperbee;
-use hypercore::{Hypercore, PartialKeypair, VerifyingKey, replication::UpdateOptions};
+use hypercore::{
+    GetOptions, Hypercore, HypercoreError, PartialKeypair, VerifyingKey, replication::UpdateOptions,
+};
 use hypercore_handshake::CipherTrait;
 use hyperswarm::Topic;
 use serde::{Deserialize, Serialize};
@@ -227,7 +229,9 @@ impl Peer {
         // TODO(spawn): tracked in ../../TODO.md alongside the other `add_stream` spawn sites.
         tokio::spawn(store.replicate(stream));
 
-        let keys = await_keys_entry(&keys_core, None, Duration::MAX, || {}).await?;
+        // Waits for replication to start and deliver the block, however long that takes.
+        let block_zero = keys_core.get(0).await?;
+        let keys = decode_keys_entry(block_zero)?;
         Self::from_keys(store, keys_core, keys).await
     }
 
@@ -338,48 +342,60 @@ impl Peer {
     }
 }
 
-/// How often to re-check whether the `keys` core's bootstrap entry has arrived.
-///
-/// `Hypercore::get` resolves `Ok(None)` straight away while no peer is replicating the core,
-/// and once one is, waits for the block for as long as it takes. Neither suits a wait with a
-/// deadline, so each `get` is bounded by this interval and then asked again.
-const KEYS_ENTRY_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
 /// Wait for the writer's bootstrap entry on the `keys` core and decode it (JS: `reader.js`'s
-/// `keysCore.get(0)`).
+/// `keysCore.get(0)`), calling `refresh` every `lookup_interval` while waiting. That is how
+/// the swarm path re-issues its DHT lookup; see [`Peer::reader_with_swarm`] for why it is
+/// necessary.
 ///
-/// `deadline` of `None` waits forever, which is what [`Peer::reader`] does: its caller already
-/// supplied a live connection, so there is nothing to re-try. `refresh` is called every
-/// `lookup_interval` while waiting, which is how the swarm path re-issues its DHT lookup; see
-/// [`Peer::reader_with_swarm`] for why that is necessary.
+/// `timeout` of `None` waits forever. Hitting it is a [`PeerError::DiscoveryTimeout`].
+///
+/// # Panics
+/// If `lookup_interval` is zero.
 pub(crate) async fn await_keys_entry(
     keys_core: &Hypercore,
-    deadline: Option<Instant>,
+    timeout: Option<Duration>,
     lookup_interval: Duration,
     mut refresh: impl FnMut(),
 ) -> Result<PeerKeys, PeerError> {
+    assert!(
+        !lookup_interval.is_zero(),
+        "DiscoveryOptions::lookup_interval must be non-zero"
+    );
     let start = Instant::now();
-    let mut last_refresh = Instant::now();
-    loop {
-        let block_zero = tokio::time::timeout(KEYS_ENTRY_POLL_INTERVAL, keys_core.get(0))
-            .await
-            .unwrap_or(Ok(None))?;
-        if let Some(bytes) = block_zero {
-            let entry: KeysEntry = serde_json::from_slice(&bytes)?;
-            return PeerKeys::try_from(entry.keys);
+    let get_block_zero = keys_core.get_with_options(
+        0,
+        GetOptions {
+            wait: true,
+            timeout,
+        },
+    );
+    tokio::pin!(get_block_zero);
+    let mut refresh_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + lookup_interval,
+        lookup_interval,
+    );
+    refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let block_zero = loop {
+        tokio::select! {
+            block_zero = &mut get_block_zero => break block_zero,
+            _ = refresh_interval.tick() => refresh(),
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(PeerError::DiscoveryTimeout {
-                elapsed: start.elapsed(),
-                peers: keys_core.peer_count(),
-            });
-        }
-        if last_refresh.elapsed() >= lookup_interval {
-            refresh();
-            last_refresh = Instant::now();
-        }
-        tokio::time::sleep(KEYS_ENTRY_POLL_INTERVAL).await;
+    };
+    match block_zero {
+        Err(HypercoreError::Timeout { .. }) => Err(PeerError::DiscoveryTimeout {
+            elapsed: start.elapsed(),
+            peers: keys_core.peer_count(),
+        }),
+        block_zero => decode_keys_entry(block_zero?),
     }
+}
+
+/// Decode the `keys` core's block 0, read by a waiting `get`.
+fn decode_keys_entry(block_zero: Option<Vec<u8>>) -> Result<PeerKeys, PeerError> {
+    let bytes = block_zero.expect("a waiting Hypercore::get resolves with the block, never None");
+    let entry: KeysEntry = serde_json::from_slice(&bytes)?;
+    PeerKeys::try_from(entry.keys)
 }
 
 #[cfg(test)]
@@ -578,6 +594,67 @@ pub(crate) mod test {
         let writer = unconnected_writer().await?;
         assert!(!writer.update(update_options_with_timeout()).await?);
         Ok(())
+    }
+
+    /// An in-memory writable core standing in for a writer's `keys` core.
+    async fn writable_keys_core() -> Hypercore {
+        hypercore::HypercoreBuilder::new(hypercore::Storage::new_memory().await.unwrap())
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// With nothing to deliver block 0, the wait ends in `DiscoveryTimeout` at the timeout,
+    /// and `refresh` runs every `lookup_interval` until then.
+    #[tokio::test]
+    async fn await_keys_entry_times_out_and_refreshes_meanwhile() {
+        let keys_core = writable_keys_core().await;
+        let mut refreshes = 0;
+        let result = await_keys_entry(
+            &keys_core,
+            Some(Duration::from_millis(250)),
+            Duration::from_millis(50),
+            || refreshes += 1,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PeerError::DiscoveryTimeout { peers: 0, .. })),
+            "{result:?}"
+        );
+        // Ticks at 50, 100, 150 and 200 ms (250 races the timeout). Slack below for a loaded machine.
+        assert!((2..=5).contains(&refreshes), "refreshed {refreshes} times");
+    }
+
+    /// The wait resolves as soon as block 0 lands, here by a local append.
+    #[tokio::test]
+    async fn await_keys_entry_resolves_when_block_zero_arrives() {
+        let keys_core = writable_keys_core().await;
+        let own_key = keys_core.key_pair().public;
+        let keys = PeerKeys {
+            feed: own_key,
+            blob_keys: own_key,
+            blobs: own_key,
+        };
+        let entry = serde_json::to_vec(&KeysEntry {
+            keys: RawPeerKeys::from(&keys),
+        })
+        .unwrap();
+        let append_later = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            keys_core.append(&entry).await.unwrap();
+        };
+        let wait = await_keys_entry(
+            &keys_core,
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(60),
+            || {},
+        );
+        let (found, ()) = tokio::join!(wait, append_later);
+        let found = found.unwrap();
+        assert_eq!(
+            (found.feed, found.blob_keys, found.blobs),
+            (keys.feed, keys.blob_keys, keys.blobs)
+        );
     }
 
     #[tokio::test]

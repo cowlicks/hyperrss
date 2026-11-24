@@ -29,7 +29,7 @@
 
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use corestore::Corestore;
@@ -54,7 +54,7 @@ pub struct DiscoveryOptions {
     /// How often a reader re-issues its topic lookup while waiting. See the [module
     /// docs](self) for why waiting on the swarm's own refresh is not viable.
     ///
-    /// Defaults to 15 seconds. Ignored by writers.
+    /// Defaults to 15 seconds. Must be non-zero. Ignored by writers.
     pub lookup_interval: Duration,
 }
 
@@ -267,8 +267,7 @@ impl Peer {
         let topic = topic_for_keys_core(&keys_core_public_key);
         let discovery = start_discovery(store, swarm, topic, JoinOpts::Both);
 
-        let deadline = opts.timeout.map(|t| Instant::now() + t);
-        let keys = await_keys_entry(&keys_core, deadline, opts.lookup_interval, || {
+        let keys = await_keys_entry(&keys_core, opts.timeout, opts.lookup_interval, || {
             discovery.refresh(JoinOpts::Both)
         })
         .await?;
