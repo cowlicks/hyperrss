@@ -21,6 +21,8 @@ default-features = false
 
 [patch.crates-io]
 hypercore = { path = "../core" }
+# For debugging dropped connections: unreleased IO error context. Drop once it is released.
+hypercore_handshake = { path = "../handshake" }
 # Same udx as the hyperswarm workspace, which patches in the local checkout.
 udx = { path = "../async-udx" }
 
