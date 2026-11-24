@@ -10,7 +10,7 @@ use std::{error::Error, time::Duration};
 
 use corestore::Corestore;
 use futures_lite::StreamExt;
-use hyperrss::{DhtConfig, DiscoveryOptions, Peer, PeerError, Swarm, decode_public_key};
+use hyperrss::{DhtConfig, DiscoveryOptions, FeedItem, Peer, PeerError, Swarm, decode_public_key};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -84,16 +84,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut seen = 0usize;
     loop {
-        // Newest first, so take everything and re-print only what is new.
-        let mut entries = Vec::new();
-        if let Ok(stream) = peer.feed().newest_first().await {
-            let mut stream = Box::pin(stream);
-            // Mid-replication reads fail rather than reporting absence, so stop at the first
-            // error and let the next pass pick the rest up.
-            while let Some(Ok(item)) = stream.next().await {
-                entries.push(item);
+        // Newest first, so take everything and re-print only what is new. A read waits for its
+        // block, so a pass that never finishes means a block that never arrives: say so rather
+        // than going quiet.
+        let pass = read_newest_first(&peer);
+        tokio::pin!(pass);
+        let entries = loop {
+            tokio::select! {
+                entries = &mut pass => break entries,
+                _ = tokio::time::sleep(SLOW_PASS) => {
+                    eprintln!("still reading the feed after {SLOW_PASS:?}: a block has not arrived");
+                }
             }
-        }
+        };
 
         if entries.len() > seen {
             for item in entries.iter().take(entries.len() - seen).rev() {
@@ -110,4 +113,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     println!("\nshutting down");
     Ok(())
+}
+
+/// How long a pass over the feed can take before it is reported as stuck.
+const SLOW_PASS: Duration = Duration::from_secs(5);
+
+/// Read the feed newest first. A failed read ends the pass early with what it has, and is
+/// reported: the next pass picks up the rest.
+async fn read_newest_first(peer: &Peer) -> Vec<FeedItem> {
+    let mut entries = Vec::new();
+    let mut stream = match peer.feed().newest_first().await {
+        Ok(stream) => Box::pin(stream),
+        Err(e) => {
+            eprintln!("could not start reading the feed: {e}");
+            return entries;
+        }
+    };
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(item) => entries.push(item),
+            Err(e) => {
+                eprintln!("reading the feed failed after {} items: {e}", entries.len());
+                break;
+            }
+        }
+    }
+    entries
 }
