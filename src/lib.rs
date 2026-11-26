@@ -29,3 +29,5 @@ pub use swarm::DiscoveryOptions;
 pub use hyperswarm::{DhtConfig, Swarm, SwarmConfig, Topic};
 // Re-exported because it is the argument of [`Peer::update`].
 pub use hypercore::replication::UpdateOptions;
+// Re-exported because it is how `KeyedBlobs::get_range` and `range_stream` wait for blocks.
+pub use hypercore::GetOptions;

@@ -5,7 +5,7 @@
 //! never holds blob bytes, only the id needed to locate them in `blobs`.
 
 use futures_lite::{Stream, StreamExt};
-use hyperbee::{traverse::TraverseConfig, Hyperbee, HyperbeeError};
+use hyperbee::{Hyperbee, HyperbeeError, traverse::TraverseConfig};
 use hyperblobs::{
     GetOptions, Hyperblobs, HyperblobsBuilder, HyperblobsBuilderError, PutBlob, PutOptions,
 };
@@ -43,7 +43,10 @@ pub struct KeyedBlobs {
 
 impl KeyedBlobs {
     /// Wrap a `blobKeys` and `blobs` [`Hypercore`] as a [`KeyedBlobs`].
-    pub fn from_hypercores(blob_keys: Hypercore, blobs: Hypercore) -> Result<Self, KeyedBlobsError> {
+    pub fn from_hypercores(
+        blob_keys: Hypercore,
+        blobs: Hypercore,
+    ) -> Result<Self, KeyedBlobsError> {
         let keys = Hyperbee::from_hypercore(blob_keys)?;
         let blobs = HyperblobsBuilder::default().core(blobs).build()?;
         Ok(Self { keys, blobs })
@@ -110,33 +113,47 @@ impl KeyedBlobs {
     /// The range is clamped to the blob, so one running past its end returns fewer bytes, or none.
     /// Unlike JS, it never reads on into the next blob. An inverted range returns no bytes.
     ///
-    /// On a reader this can wait indefinitely for a block no peer can supply. There is no timeout
-    /// yet, so wrap the call in one if that matters.
+    /// `block_read_options` says how each block read waits for a block not stored locally, the
+    /// equivalent of JS's `blobsOpts` (`wait` and `timeout`):
+    /// - The default waits indefinitely, even while no peer is replicating yet, like JS.
+    /// - [`GetOptions::with_timeout`](hypercore::GetOptions::with_timeout) fails a block read
+    ///   that takes longer with [`HypercoreError::Timeout`]. It bounds each block, not the
+    ///   whole range.
+    /// - [`GetOptions::without_waiting`](hypercore::GetOptions::without_waiting) reads only local
+    ///   blocks, failing with `BlockNotAvailable` on the first missing one.
     pub async fn get_range(
         &self,
         id: &PutBlob,
         start: u64,
         inclusive_end: Option<u64>,
+        block_read_options: hypercore::GetOptions,
     ) -> Result<Vec<u8>, KeyedBlobsError> {
-        let range = Self::range_options(start, inclusive_end);
+        let range = Self::range_options(start, inclusive_end, block_read_options);
         Ok(self.blobs.get(id, &range).await?)
     }
 
     /// Stream the same bytes as [`KeyedBlobs::get_range`] one block at a time, so a large range
-    /// can be served without holding all of it in memory. The stream ends after yielding an
-    /// [`Err`].
+    /// can be served without holding all of it in memory. `block_read_options` is as for
+    /// [`KeyedBlobs::get_range`]. The stream ends after yielding an [`Err`].
     pub fn range_stream(
         &self,
         id: &PutBlob,
         start: u64,
         inclusive_end: Option<u64>,
+        block_read_options: hypercore::GetOptions,
     ) -> impl Stream<Item = Result<Vec<u8>, KeyedBlobsError>> + '_ {
-        let range = Self::range_options(start, inclusive_end);
+        let range = Self::range_options(start, inclusive_end, block_read_options);
         self.blobs.read_stream(id, &range).map(|chunk| Ok(chunk?))
     }
 
-    fn range_options(start: u64, inclusive_end: Option<u64>) -> GetOptions {
+    fn range_options(
+        start: u64,
+        inclusive_end: Option<u64>,
+        hypercore::GetOptions { wait, timeout }: hypercore::GetOptions,
+    ) -> GetOptions {
         GetOptions {
+            wait,
+            timeout,
             start: Some(start),
             end: inclusive_end,
             ..Default::default()
@@ -180,6 +197,7 @@ mod test {
     use super::*;
     use crate::peer::test::{connect_a_reader, unconnected_writer, update_options_with_timeout};
     use hypercore::{HypercoreBuilder, Storage};
+    use std::time::Duration;
 
     /// The block size [`KeyedBlobs::put`] chunks at, since it uses [`PutOptions::default`].
     const BLOCK_SIZE: usize = 64 * 1024;
@@ -199,7 +217,9 @@ mod test {
         start: u64,
         inclusive_end: Option<u64>,
     ) -> Result<Vec<u8>, KeyedBlobsError> {
-        let from_get_range = keyed_blobs.get_range(id, start, inclusive_end).await?;
+        let from_get_range = keyed_blobs
+            .get_range(id, start, inclusive_end, Default::default())
+            .await?;
         let chunks = stream_chunks(keyed_blobs, id, start, inclusive_end).await?;
         assert_eq!(from_get_range, chunks.concat());
         Ok(from_get_range)
@@ -211,7 +231,8 @@ mod test {
         start: u64,
         inclusive_end: Option<u64>,
     ) -> Result<Vec<Vec<u8>>, KeyedBlobsError> {
-        let mut stream = Box::pin(keyed_blobs.range_stream(id, start, inclusive_end));
+        let mut stream =
+            Box::pin(keyed_blobs.range_stream(id, start, inclusive_end, Default::default()));
         let mut chunks = vec![];
         while let Some(chunk) = stream.next().await {
             chunks.push(chunk?);
@@ -299,6 +320,75 @@ mod test {
             read_range_both_ways(&keyed_blobs, &id, 10, Some(5))
                 .await?
                 .is_empty()
+        );
+        Ok(())
+    }
+
+    /// An id pointing past everything the store holds, so none of its blocks exist.
+    fn id_past_the_end(id: &PutBlob) -> PutBlob {
+        PutBlob {
+            block_offset: id.block_offset + 100,
+            byte_offset: id.byte_offset + 100 * BLOCK_SIZE as u64,
+            ..id.clone()
+        }
+    }
+
+    /// `block_read_options` reaches the block reads: a timeout bounds a missing block, in both
+    /// `get_range` and `range_stream`.
+    #[tokio::test]
+    async fn a_range_read_of_a_missing_block_honors_the_timeout() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let id = keyed_blobs.put(b"key", &patterned_bytes(10)).await?;
+        let missing = id_past_the_end(&id);
+        let with_timeout = || hypercore::GetOptions::with_timeout(Duration::from_millis(50));
+        let is_timeout = |result: &Result<Vec<u8>, KeyedBlobsError>| {
+            matches!(
+                result,
+                Err(KeyedBlobsError::Hyperblobs(
+                    hyperblobs::Error::HypercoreError(HypercoreError::Timeout { .. })
+                ))
+            )
+        };
+
+        let from_get_range = tokio::time::timeout(
+            Duration::from_secs(5),
+            keyed_blobs.get_range(&missing, 0, None, with_timeout()),
+        )
+        .await
+        .expect("the timeout did not reach get_range");
+        assert!(is_timeout(&from_get_range), "{from_get_range:?}");
+
+        let mut stream = Box::pin(keyed_blobs.range_stream(&missing, 0, None, with_timeout()));
+        let from_stream = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the timeout did not reach range_stream")
+            .expect("a chunk or error is yielded");
+        assert!(is_timeout(&from_stream), "{from_stream:?}");
+        Ok(())
+    }
+
+    /// Without waiting, a missing block fails the read at once.
+    #[tokio::test]
+    async fn a_range_read_without_waiting_fails_on_a_missing_block() -> Result<(), KeyedBlobsError>
+    {
+        let keyed_blobs = new_keyed_blobs().await;
+        let id = keyed_blobs.put(b"key", &patterned_bytes(10)).await?;
+        let result = keyed_blobs
+            .get_range(
+                &id_past_the_end(&id),
+                0,
+                None,
+                hypercore::GetOptions::without_waiting(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(KeyedBlobsError::Hyperblobs(
+                    hyperblobs::Error::BlockNotAvailable(_)
+                ))
+            ),
+            "{result:?}"
         );
         Ok(())
     }
