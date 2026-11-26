@@ -58,6 +58,13 @@ pub enum FeedError {
     /// A `key` namespace entry had no value.
     #[error("item {0} has no value")]
     MissingItemValue(ItemKey),
+    /// [`Feed::append`] was given an item whose key the feed already holds. Item keys never
+    /// change, so this is the same item again: use [`Feed::replace_item`] to change it.
+    #[error("item {0} is already in the feed")]
+    DuplicateKey(ItemKey),
+    /// [`Feed::replace_item`] was given an item the feed does not hold.
+    #[error("item {0} is not in the feed")]
+    ItemNotFound(ItemKey),
 }
 
 /// The position of the `index`th appended item.
@@ -72,6 +79,15 @@ fn index_from_position(position: &[u8]) -> Result<u64, FeedError> {
         .copied()
         .map(u64::from_be_bytes)
         .ok_or_else(|| FeedError::InvalidOrderKey(position.to_vec()))
+}
+
+/// The item stored under `key` in the `key` namespace, if there is one.
+async fn read_item(key_sub: &Prefixed, key: ItemKey) -> Result<Option<FeedItem>, FeedError> {
+    let Some((_, value)) = key_sub.get(key.as_bytes()).await? else {
+        return Ok(None);
+    };
+    let value = value.ok_or(FeedError::MissingItemValue(key))?;
+    Ok(Some(serde_json::from_slice(&value)?))
 }
 
 /// A stream of [`FeedItem`]s with [`Metadata`] of its own. See the [module docs](self) for how
@@ -126,9 +142,17 @@ impl Feed {
     }
 
     /// Add `item` to the end of the feed.
+    ///
+    /// # Errors
+    /// [`FeedError::DuplicateKey`] if the feed already holds an item with this key, in which case
+    /// nothing is written. The check and the writes are separate steps, so two appends of the same
+    /// item racing each other on one writer can both get through.
     pub async fn append(&self, item: &FeedItem) -> Result<(), FeedError> {
-        let position = self.next_position().await?;
         let key = item.key();
+        if self.has_key(key).await? {
+            return Err(FeedError::DuplicateKey(key));
+        }
+        let position = self.next_position().await?;
         // The item goes first: a crash between these leaves an item the feed doesn't list, where
         // the other order would leave a listed item that fails every read.
         self.key_sub()
@@ -140,11 +164,51 @@ impl Feed {
         Ok(())
     }
 
+    /// The item with this `key`, if the feed holds one.
+    pub async fn get(&self, key: ItemKey) -> Result<Option<FeedItem>, FeedError> {
+        read_item(&self.key_sub(), key).await
+    }
+
+    /// Replace the stored value of `item`, which keeps its key and its position in the feed.
+    /// Get the item with [`Feed::get`] (or from a stream), change its `metadata` or `data`, and
+    /// pass it back.
+    ///
+    /// # Errors
+    /// [`FeedError::ItemNotFound`] if the feed holds no item with this key, in which case nothing
+    /// is written. Use [`Feed::append`] to add one.
+    pub async fn replace_item(&self, item: &FeedItem) -> Result<(), FeedError> {
+        let key = item.key();
+        if !self.has_key(key).await? {
+            return Err(FeedError::ItemNotFound(key));
+        }
+        self.key_sub()
+            .put(key.as_bytes(), Some(&serde_json::to_vec(item)?))
+            .await?;
+        Ok(())
+    }
+
     /// Stream the feed from its newest item to its oldest.
     pub async fn newest_first<'a>(
         &self,
     ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + 'a, FeedError> {
-        let conf = TraverseConfigBuilder::default().reversed(true).build()?;
+        self.items_in_order(true).await
+    }
+
+    /// Stream the feed from its oldest item to its newest.
+    pub async fn oldest_first<'a>(
+        &self,
+    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + 'a, FeedError> {
+        self.items_in_order(false).await
+    }
+
+    /// Stream the items in feed order, or in reverse when `newest_first` is set.
+    async fn items_in_order<'a>(
+        &self,
+        newest_first: bool,
+    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + 'a, FeedError> {
+        let conf = TraverseConfigBuilder::default()
+            .reversed(newest_first)
+            .build()?;
         let order_stream = self.order_sub().traverse(&conf).await?;
         let key_sub = Arc::new(self.key_sub());
         Ok(order_stream.then(move |order_entry| {
@@ -156,12 +220,9 @@ impl Feed {
                     .ok_or(FeedError::MissingOrderValue(order_entry.key))?;
                 let key = ItemKey::from_bytes(&key_bytes)
                     .ok_or_else(|| FeedError::InvalidItemKey(key_bytes.clone()))?;
-                let (_, value) = key_sub
-                    .get(&key_bytes)
+                read_item(&key_sub, key)
                     .await?
-                    .ok_or(FeedError::MissingKeyEntry(key))?;
-                let value = value.ok_or(FeedError::MissingItemValue(key))?;
-                Ok(serde_json::from_slice(&value)?)
+                    .ok_or(FeedError::MissingKeyEntry(key))
             }
         }))
     }
@@ -335,6 +396,99 @@ pub(crate) mod test {
             items_newest_first(&feed).await,
             Err(FeedError::MissingKeyEntry(key)) if key == missing.key()
         ));
+        Ok(())
+    }
+
+    async fn items_oldest_first(feed: &Feed) -> Result<Vec<FeedItem>, FeedError> {
+        let mut stream = Box::pin(feed.oldest_first().await?);
+        let mut items = vec![];
+        while let Some(item) = stream.next().await {
+            items.push(item?);
+        }
+        Ok(items)
+    }
+
+    #[tokio::test]
+    async fn items_stream_oldest_first() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let (first, second, third) = (
+            item_titled("first"),
+            item_titled("second"),
+            item_titled("third"),
+        );
+
+        for item in [&first, &second, &third] {
+            feed.append(item).await?;
+        }
+
+        assert_eq!(items_oldest_first(&feed).await?, [first, second, third]);
+        Ok(())
+    }
+
+    /// Appending an item twice used to overwrite it and add a second `order` entry, so it was
+    /// listed twice.
+    #[tokio::test]
+    async fn appending_an_item_twice_is_rejected() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let item = item_titled("once");
+        feed.append(&item).await?;
+
+        let again = feed.append(&item).await;
+
+        assert!(
+            matches!(again, Err(FeedError::DuplicateKey(key)) if key == item.key()),
+            "{again:?}"
+        );
+        assert_eq!(items_newest_first(&feed).await?, [item]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_finds_an_item_by_key() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let (present, absent) = (item_titled("present"), item_titled("absent"));
+
+        feed.append(&present).await?;
+
+        assert_eq!(feed.get(present.key()).await?, Some(present));
+        assert_eq!(feed.get(absent.key()).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replace_item_changes_the_value_and_keeps_the_position() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let (first, second, third) = (
+            item_titled("first"),
+            item_titled("second"),
+            item_titled("third"),
+        );
+        for item in [&first, &second, &third] {
+            feed.append(item).await?;
+        }
+
+        let mut edited = feed.get(second.key()).await?.expect("second was appended");
+        edited.data = json!({"body": "edited"});
+        feed.replace_item(&edited).await?;
+
+        assert_eq!(feed.get(second.key()).await?, Some(edited.clone()));
+        assert_eq!(items_oldest_first(&feed).await?, [first, edited, third]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacing_an_item_not_in_the_feed_is_rejected() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let stranger = item_titled("never appended");
+
+        let result = feed.replace_item(&stranger).await;
+
+        assert!(
+            matches!(result, Err(FeedError::ItemNotFound(key)) if key == stranger.key()),
+            "{result:?}"
+        );
+        assert!(items_newest_first(&feed).await?.is_empty());
+        assert_eq!(feed.get(stranger.key()).await?, None);
         Ok(())
     }
 
