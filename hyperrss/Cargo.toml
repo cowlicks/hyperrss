@@ -1,0 +1,49 @@
+[package]
+name = "hyperrss"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tracing = "0.1.40"
+futures-lite = "2"
+thiserror = "1"
+hypercore_handshake = "0.6.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+data-encoding = "2.6.0"
+signature = "2.2.0"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dependencies.hyperbee]
+path = "../../bee"
+default-features = false
+
+[dependencies.hypercore]
+version = "0.17.0-alpha.1"
+default-features = false
+features = ["sparse", "replication"]
+
+[dependencies.corestore]
+path = "../../store"
+
+[dependencies.hyperblobs]
+path = "../../blobs"
+
+[dependencies.hyperswarm]
+path = "../../swarm/swarm"
+
+# For `discovery_key`: the swarm topic a feed is announced under. Same registry version
+# `core` and `corestore` resolve, so it is the same crate instance.
+[dependencies.hypercore-protocol]
+version = "0.7.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+# Not just for tests: this version floor also covers `hyperdht`'s real connections, since cargo
+# resolves one 0.2.x for the whole graph. 0.2.0 stalls on frames of about 64 KiB and up.
+uint24le_framing = "0.2.1"
+# For the in-process bootstrap DHT the swarm integration test and examples run against.
+hyperdht = { path = "../../swarm/hdht" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

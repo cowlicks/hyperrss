@@ -1,3 +1,13 @@
+# Layout
+
+A Cargo workspace. Each crate is a directory at the top level:
+
+- `hyperrss/`: the library. A feed is 4 Hypercores (`keys`, `feed`, `blobKeys`, `blobs`) in one
+  `Corestore`, with `Peer` to read, write and replicate it, and DHT discovery through `hyperswarm`.
+
+The root `Cargo.toml` holds the `[patch.crates-io]` entries pointing at local checkouts of
+unreleased crates. Patches only take effect in the workspace root, so every crate shares them.
+
 # Usage
 
 ## Examples
@@ -8,8 +18,8 @@ to a subscriber and it finds the publisher over the DHT.
 Against the public DHT:
 
 ```sh
-cargo run --example publish   -- ./store-a myfeed    # prints the feed id, then keeps appending
-cargo run --example subscribe -- ./store-b <feed-id> # prints items as they arrive
+cargo run -p hyperrss --example publish   -- ./store-a myfeed    # prints the feed id, then keeps appending
+cargo run -p hyperrss --example subscribe -- ./store-b <feed-id> # prints items as they arrive
 ```
 
 The stores are on disk, so restarting `publish` against the same directory keeps the same
@@ -18,9 +28,9 @@ feed id.
 To try it without the public network, run your own bootstrap node and point both at it:
 
 ```sh
-cargo run --example bootstrap                        # prints 127.0.0.1:PORT
-cargo run --example publish   -- ./store-a myfeed    --bootstrap 127.0.0.1:PORT
-cargo run --example subscribe -- ./store-b <feed-id> --bootstrap 127.0.0.1:PORT
+cargo run -p hyperrss --example bootstrap                        # prints 127.0.0.1:PORT
+cargo run -p hyperrss --example publish   -- ./store-a myfeed    --bootstrap 127.0.0.1:PORT
+cargo run -p hyperrss --example subscribe -- ./store-b <feed-id> --bootstrap 127.0.0.1:PORT
 ```
 
 Set `RUST_LOG=hyperrss=debug,hyperswarm=debug` to watch discovery happen.
