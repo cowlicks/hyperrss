@@ -1,0 +1,24 @@
+[package]
+name = "hyperrss-import"
+version = "0.1.0"
+edition = "2024"
+description = "Import RSS and Atom feeds into hyperrss feeds"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+hyperrss = { path = "../hyperrss" }
+data-encoding = "2.6.0"
+feed-rs = "2"
+futures-lite = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+tracing = "0.1.40"
+
+[dev-dependencies]
+axum = "0.8"
+corestore = { path = "../../store" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,474 @@
+//! [`RssImporter`] against a local HTTP server serving a fixture feed and its enclosures.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::get,
+};
+use corestore::Corestore;
+use futures_lite::StreamExt;
+use hyperrss::{FeedItem, Kind, Metadata, Peer};
+use hyperrss_import::{
+    ImportError, ImportOptions, RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND,
+    RSS_ITEM_KIND_VERSION, RssFeedMetadata, RssImporter, RssItemData, RssItemMetadata,
+};
+use serde_json::json;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// One `<item>` of the fixture feed.
+#[derive(Clone)]
+struct FixtureEntry {
+    guid: &'static str,
+    title: &'static str,
+    /// `pubDate` day of January 2025, so later entries can be made newer.
+    day: u32,
+    /// File name of an enclosure served under `/files/`.
+    enclosure: Option<&'static str>,
+}
+
+fn entry(guid: &'static str, day: u32, enclosure: Option<&'static str>) -> FixtureEntry {
+    FixtureEntry {
+        guid,
+        title: guid,
+        day,
+        enclosure,
+    }
+}
+
+#[derive(Default)]
+struct ServerState {
+    entries: Vec<FixtureEntry>,
+    files: HashMap<String, Vec<u8>>,
+    /// Files answered with a 500 instead of their bytes.
+    failing_files: HashSet<String>,
+}
+
+/// A local HTTP server serving `/feed.xml` (RSS 2.0, newest entry first) and `/files/{name}`.
+struct FixtureServer {
+    base_url: String,
+    state: Arc<Mutex<ServerState>>,
+}
+
+impl FixtureServer {
+    async fn start() -> Self {
+        let state = Arc::new(Mutex::new(ServerState::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/feed.xml", get(serve_feed))
+            .route("/files/{name}", get(serve_file))
+            .with_state((state.clone(), base_url.clone()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { base_url, state }
+    }
+
+    fn feed_url(&self) -> String {
+        format!("{}/feed.xml", self.base_url)
+    }
+
+    fn set_entries(&self, entries: &[FixtureEntry]) {
+        self.state.lock().unwrap().entries = entries.to_vec();
+    }
+
+    fn add_file(&self, name: &str, bytes: &[u8]) {
+        let mut state = self.state.lock().unwrap();
+        state.files.insert(name.to_string(), bytes.to_vec());
+    }
+
+    fn set_failing(&self, name: &str, failing: bool) {
+        let mut state = self.state.lock().unwrap();
+        if failing {
+            state.failing_files.insert(name.to_string());
+        } else {
+            state.failing_files.remove(name);
+        }
+    }
+}
+
+type AppState = (Arc<Mutex<ServerState>>, String);
+
+async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoResponse {
+    let state = state.lock().unwrap();
+    let mut entries = state.entries.clone();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.day));
+    let items: String = entries
+        .iter()
+        .map(|entry| {
+            let enclosure = entry
+                .enclosure
+                .map(|name| {
+                    let length = state.files.get(name).map_or(0, Vec::len);
+                    format!(
+                        r#"<enclosure url="{base_url}/files/{name}" length="{length}" type="audio/mpeg"/>"#
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "<item><guid>{}</guid><title>{}</title><link>{base_url}/{}</link>\
+                 <description>about {}</description>\
+                 <pubDate>{:02} Jan 2025 00:00:00 GMT</pubDate>{enclosure}</item>",
+                entry.guid, entry.title, entry.guid, entry.title, entry.day
+            )
+        })
+        .collect();
+    let xml = format!(
+        r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Fixture podcast</title>
+        <link>{base_url}</link><description>For tests</description>{items}</channel></rss>"#
+    );
+    ([("content-type", "application/rss+xml")], xml)
+}
+
+async fn serve_file(
+    State((state, _)): State<AppState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let state = state.lock().unwrap();
+    if state.failing_files.contains(&name) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+    }
+    match state.files.get(&name) {
+        Some(bytes) => (StatusCode::OK, bytes.clone()),
+        None => (StatusCode::NOT_FOUND, Vec::new()),
+    }
+}
+
+async fn writer_peer() -> Peer {
+    Peer::writer(&Corestore::new_mem().await, "imported")
+        .await
+        .unwrap()
+}
+
+/// The feed's items as `(title, data)`, oldest first.
+async fn imported_items(peer: &Peer) -> Vec<(String, RssItemData)> {
+    let mut stream = Box::pin(peer.feed().oldest_first().await.unwrap());
+    let mut items = vec![];
+    while let Some(item) = stream.next().await {
+        let item = item.unwrap();
+        assert_eq!(item.metadata.kind.name, RSS_ITEM_KIND);
+        let metadata: RssItemMetadata = serde_json::from_value(item.metadata.data).unwrap();
+        let data: RssItemData = serde_json::from_value(item.data).unwrap();
+        items.push((metadata.title.unwrap(), data));
+    }
+    items
+}
+
+async fn imported_titles(peer: &Peer) -> Vec<String> {
+    imported_items(peer)
+        .await
+        .into_iter()
+        .map(|(title, _)| title)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_first_import_appends_entries_oldest_first_with_their_enclosures() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("one.mp3", b"episode one audio");
+    server.set_entries(&[
+        entry("one", 1, Some("one.mp3")),
+        entry("two", 2, None),
+        entry("three", 3, None),
+    ]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.appended.len(), 3);
+    assert!(report.metadata_updated);
+    let items = imported_items(&peer).await;
+    let titles: Vec<&str> = items.iter().map(|(title, _)| title.as_str()).collect();
+    assert_eq!(titles, ["one", "two", "three"]);
+
+    let (_, one) = &items[0];
+    assert_eq!(one.source_id, "one");
+    assert_eq!(one.summary.as_deref(), Some("about one"));
+    let [enclosure] = &one.enclosures[..] else {
+        panic!("expected one enclosure, got {:?}", one.enclosures);
+    };
+    assert_eq!(enclosure.content_type.as_deref(), Some("audio/mpeg"));
+    assert_eq!(enclosure.byte_length, 17);
+    assert_eq!(
+        enclosure.original_url,
+        format!("{}/files/one.mp3", server.base_url)
+    );
+    let stored = peer
+        .keyed_blobs()
+        .get(enclosure.blob_key.as_bytes())
+        .await?;
+    assert_eq!(stored.as_deref(), Some(&b"episode one audio"[..]));
+
+    let metadata = peer.feed().metadata().await?.expect("metadata was set");
+    assert_eq!(metadata.kind.name, RSS_FEED_KIND);
+    let metadata: RssFeedMetadata = serde_json::from_value(metadata.data)?;
+    assert_eq!(metadata.title.as_deref(), Some("Fixture podcast"));
+    assert_eq!(metadata.source_url, server.feed_url());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_import_with_nothing_new_writes_nothing() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.set_entries(&[entry("one", 1, None), entry("two", 2, None)]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+    importer.import_once().await?;
+    let version = peer.feed().version();
+
+    let report = importer.import_once().await?;
+
+    assert!(report.appended.is_empty());
+    assert!(!report.metadata_updated);
+    assert_eq!(peer.feed().version(), version, "nothing was written");
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_new_entries_are_appended() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.set_entries(&[entry("one", 1, None), entry("two", 2, None)]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+    importer.import_once().await?;
+
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, None),
+        entry("three", 3, None),
+        entry("four", 4, None),
+    ]);
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.appended.len(), 2);
+    assert_eq!(
+        imported_titles(&peer).await,
+        ["one", "two", "three", "four"]
+    );
+    Ok(())
+}
+
+/// The importer keeps no state: a new one learns what is imported from the feed.
+#[tokio::test]
+async fn a_reopened_importer_does_not_import_again() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.set_entries(&[entry("one", 1, None), entry("two", 2, None)]);
+    let peer = writer_peer().await;
+    RssImporter::open(&peer, server.feed_url(), ImportOptions::default())
+        .await?
+        .import_once()
+        .await?;
+
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, None),
+        entry("three", 3, None),
+    ]);
+    let mut reopened =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+    let report = reopened.import_once().await?;
+
+    assert_eq!(report.appended.len(), 1);
+    assert_eq!(imported_titles(&peer).await, ["one", "two", "three"]);
+    Ok(())
+}
+
+/// A failed download stops the pass at its entry: the older entries are kept, the newer ones wait,
+/// and the next import resumes from the failed one, so the feed stays in order.
+#[tokio::test]
+async fn a_failed_enclosure_download_stops_the_pass_and_is_retried() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("two.mp3", b"two");
+    server.set_failing("two.mp3", true);
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, Some("two.mp3")),
+        entry("three", 3, None),
+    ]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    let failed = importer.import_once().await;
+
+    assert!(
+        matches!(&failed, Err(ImportError::Download { url, .. }) if url.ends_with("/two.mp3")),
+        "{failed:?}"
+    );
+    assert_eq!(imported_titles(&peer).await, ["one"]);
+
+    server.set_failing("two.mp3", false);
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.appended.len(), 2);
+    assert_eq!(imported_titles(&peer).await, ["one", "two", "three"]);
+    Ok(())
+}
+
+/// The point of `max_new_items`: a podcast with a long back catalogue imports only its latest
+/// episodes, and the skipped ones are not backfilled by the next poll.
+#[tokio::test]
+async fn max_new_items_keeps_the_newest_and_never_backfills() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, None),
+        entry("three", 3, None),
+        entry("four", 4, None),
+    ]);
+    let peer = writer_peer().await;
+    let options = ImportOptions {
+        max_new_items: Some(2),
+        ..ImportOptions::default()
+    };
+    let mut importer = RssImporter::open(&peer, server.feed_url(), options).await?;
+
+    importer.import_once().await?;
+    assert_eq!(imported_titles(&peer).await, ["three", "four"]);
+
+    let report = importer.import_once().await?;
+    assert!(report.appended.is_empty(), "{report:?}");
+
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, None),
+        entry("three", 3, None),
+        entry("four", 4, None),
+        entry("five", 5, None),
+    ]);
+    importer.import_once().await?;
+    assert_eq!(imported_titles(&peer).await, ["three", "four", "five"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_same_enclosure_in_two_entries_is_stored_once() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("theme.mp3", b"theme tune");
+    server.add_file("copy.mp3", b"theme tune");
+    server.set_entries(&[
+        entry("one", 1, Some("theme.mp3")),
+        entry("two", 2, Some("copy.mp3")),
+    ]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    importer.import_once().await?;
+
+    let items = imported_items(&peer).await;
+    assert_eq!(
+        items[0].1.enclosures[0].blob_key,
+        items[1].1.enclosures[0].blob_key
+    );
+    assert_eq!(peer.keyed_blobs().get_keys().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_source_that_is_not_a_feed_is_a_parse_error() -> TestResult {
+    let server = FixtureServer::start().await;
+    let peer = writer_peer().await;
+    let not_a_feed = format!("{}/files/missing", server.base_url);
+    server.add_file("missing", b"<html>not a feed</html>");
+    let mut importer = RssImporter::open(&peer, not_a_feed, ImportOptions::default()).await?;
+
+    let result = importer.import_once().await;
+
+    assert!(matches!(result, Err(ImportError::Parse(_))), "{result:?}");
+    assert!(imported_titles(&peer).await.is_empty());
+    Ok(())
+}
+
+/// RSS items only belong in a feed whose feed kind names them, so a feed that already has another
+/// feed kind is refused, and left as it was.
+#[tokio::test]
+async fn a_feed_of_another_feed_kind_is_refused() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.set_entries(&[entry("one", 1, None)]);
+    let peer = writer_peer().await;
+    let other = Metadata::new(Kind::new("example/notes", 1), json!({"title": "Notes"}));
+    peer.feed().set_metadata(&other).await?;
+    let version = peer.feed().version();
+
+    let result = RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await;
+
+    assert!(
+        matches!(&result, Err(ImportError::WrongFeedKind { found }) if found.name == "example/notes"),
+        "{result:?}"
+    );
+    assert_eq!(peer.feed().metadata().await?, Some(other));
+    assert_eq!(peer.feed().version(), version, "nothing was written");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_newer_rss_feed_kind_is_refused() -> TestResult {
+    let server = FixtureServer::start().await;
+    let peer = writer_peer().await;
+    let newer = Kind::new(RSS_FEED_KIND, RSS_FEED_KIND_VERSION + 1);
+    peer.feed()
+        .set_metadata(&Metadata::new(newer.clone(), json!({})))
+        .await?;
+
+    let result = RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await;
+
+    assert!(
+        matches!(&result, Err(ImportError::UnsupportedKindVersion { kind }) if *kind == newer),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// A newer importer's items cannot be read as this version's, and skipping them would import their
+/// entries again, so the feed is refused.
+#[tokio::test]
+async fn a_newer_rss_item_kind_is_refused() -> TestResult {
+    let server = FixtureServer::start().await;
+    let peer = writer_peer().await;
+    let newer = Kind::new(RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION + 1);
+    let item = FeedItem::new(
+        Metadata::new(newer.clone(), json!({"title": "from the future"})),
+        json!({"a_shape": "this version does not know"}),
+    );
+    peer.feed().append(&item).await?;
+
+    let result = RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await;
+
+    assert!(
+        matches!(&result, Err(ImportError::UnsupportedKindVersion { kind }) if *kind == newer),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// A feed with no feed kind yet is the one case where the importer claims the feed for its own.
+#[tokio::test]
+async fn a_feed_with_no_metadata_becomes_an_rss_feed() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.set_entries(&[entry("one", 1, None)]);
+    let peer = writer_peer().await;
+    assert_eq!(peer.feed().metadata().await?, None);
+
+    RssImporter::open(&peer, server.feed_url(), ImportOptions::default())
+        .await?
+        .import_once()
+        .await?;
+
+    let metadata = peer.feed().metadata().await?.expect("metadata was set");
+    assert_eq!(
+        metadata.kind,
+        Kind::new(RSS_FEED_KIND, RSS_FEED_KIND_VERSION)
+    );
+    Ok(())
+}

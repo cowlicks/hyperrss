@@ -1,0 +1,610 @@
+//! Import RSS and Atom feeds into [`hyperrss`] feeds.
+//!
+//! An [`RssImporter`] polls one source feed and appends its new entries to a writer
+//! [`Peer`]'s [`Feed`](hyperrss::Feed), downloading each entry's enclosures (podcast audio, video)
+//! into the peer's [`KeyedBlobs`](hyperrss::KeyedBlobs) so readers get them over the
+//! peer-to-peer network rather than from the original host.
+//!
+//! # What gets stored
+//!
+//! In the terms of the schema (`SCHEMA.md` in the hrss repository), the feed is of the feed kind
+//! [`RSS_FEED_KIND`], with an [`RssFeedMetadata`] as its metadata's data, and holds items of the
+//! item kind [`RSS_ITEM_KIND`]: their `metadata.data` is an [`RssItemMetadata`] and their `data` is
+//! an [`RssItemData`]. An enclosure is stored under the lowercase hex SHA-256 of its bytes, so the
+//! same file in two entries is stored once.
+//!
+//! [`RssImporter::open`] refuses a feed of another feed kind, and a feed or item of a newer version
+//! of these kinds than this crate knows. A feed with no metadata yet is accepted and becomes an
+//! [`RSS_FEED_KIND`] feed.
+//!
+//! # Which entries are new
+//!
+//! Entries are put newest first: by published date when every entry has one, otherwise in the
+//! order the source lists them, which is newest first for almost every RSS and Atom feed. Entries
+//! are then taken until the first one already imported, so an entry older than the newest imported
+//! one is never imported, even if it was never seen. That is what keeps
+//! [`ImportOptions::max_new_items`] from backfilling skipped entries on the next poll. The new
+//! entries are appended oldest first, so the feed reads in the source's order.
+//!
+//! The importer keeps no state of its own: each item records the source entry's id, and
+//! [`RssImporter::open`] rebuilds the set of imported ids from the feed.
+//!
+//! Not yet handled: images inside an entry's HTML, the feed's own image, and changes to entries
+//! already imported.
+
+use std::{collections::HashSet, time::Duration};
+
+use feed_rs::model::{Entry, Feed as SourceFeed, Link, Text};
+use futures_lite::StreamExt;
+use hyperrss::{FeedError, FeedItem, ItemKey, KeyedBlobsError, Kind, Metadata, Peer};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tracing::{debug, info, warn};
+
+/// Name of the item kind of the items an [`RssImporter`] appends. See [`RSS_ITEM_KIND_VERSION`].
+pub const RSS_ITEM_KIND: &str = "hyperrss/rss-item";
+/// The version of [`RSS_ITEM_KIND`] this crate writes, and the newest it reads.
+pub const RSS_ITEM_KIND_VERSION: u32 = 1;
+/// Name of the feed kind an [`RssImporter`] gives its feed. Its feeds hold [`RSS_ITEM_KIND`] items.
+/// See [`RSS_FEED_KIND_VERSION`].
+pub const RSS_FEED_KIND: &str = "hyperrss/rss-feed";
+/// The version of [`RSS_FEED_KIND`] this crate writes, and the newest it reads.
+pub const RSS_FEED_KIND_VERSION: u32 = 1;
+
+/// Errors produced by [`RssImporter`].
+#[derive(Error, Debug)]
+#[non_exhaustive]
+pub enum ImportError {
+    /// The [`Peer`] given to [`RssImporter::open`] cannot append to its feed.
+    #[error("the peer is a reader, so it cannot import into its feed")]
+    NotWriter,
+    /// Building the HTTP client failed.
+    #[error("could not build the HTTP client: {0}")]
+    HttpClient(#[source] reqwest::Error),
+    /// Fetching the source feed or an enclosure failed, including an HTTP error status.
+    #[error("could not download {url}: {source}")]
+    Download {
+        /// What was being downloaded.
+        url: String,
+        /// Why it failed.
+        #[source]
+        source: reqwest::Error,
+    },
+    /// The source feed is not RSS, Atom or JSON Feed that could be parsed.
+    #[error("could not parse the source feed: {0}")]
+    Parse(#[from] feed_rs::parser::ParseFeedError),
+    /// An error from the [`Feed`](hyperrss::Feed).
+    #[error("error from the feed: {0}")]
+    Feed(#[from] FeedError),
+    /// An error from the [`KeyedBlobs`](hyperrss::KeyedBlobs).
+    #[error("error from the keyed blobs: {0}")]
+    KeyedBlobs(#[from] KeyedBlobsError),
+    /// An item or the feed metadata could not be encoded or decoded.
+    #[error("error encoding or decoding feed data: {0}")]
+    Encoding(#[from] serde_json::Error),
+    /// An item of kind [`RSS_ITEM_KIND`] already in the feed has data this version cannot read.
+    #[error("item {key} is an RSS item, but its data could not be read: {source}")]
+    InvalidStoredItem {
+        /// The item.
+        key: ItemKey,
+        /// Why its data could not be read.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The feed already has a feed kind other than [`RSS_FEED_KIND`], so RSS items do not belong
+    /// in it.
+    #[error(
+        "the feed is of feed kind {} version {}, not {RSS_FEED_KIND}",
+        found.name,
+        found.version
+    )]
+    WrongFeedKind {
+        /// The feed's kind.
+        found: Kind,
+    },
+    /// The feed's kind, or the kind of an item in it, is [`RSS_FEED_KIND`] or [`RSS_ITEM_KIND`] but
+    /// a newer version than this crate knows, written by a newer importer.
+    #[error(
+        "the feed holds {} version {}, newer than this importer knows",
+        kind.name,
+        kind.version
+    )]
+    UnsupportedKindVersion {
+        /// The kind, with its version.
+        kind: Kind,
+    },
+}
+
+/// Options for an [`RssImporter`].
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    /// Import at most this many new entries per [`RssImporter::import_once`], the newest ones.
+    /// The older new entries are skipped for good (see the [crate docs](crate)), so on a first
+    /// import of a podcast with hundreds of episodes this keeps only the latest few.
+    ///
+    /// `None` (the default) imports every new entry.
+    pub max_new_items: Option<usize>,
+    /// Give up connecting to a server after this long. Defaults to 30 seconds.
+    pub connect_timeout: Duration,
+    /// Give up on a download when no data has arrived for this long. Bounds a stalled transfer
+    /// without bounding a large one. Defaults to 60 seconds.
+    pub read_timeout: Duration,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            max_new_items: None,
+            connect_timeout: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The [`Metadata::data`] of the feed, for kind [`RSS_FEED_KIND`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RssFeedMetadata {
+    /// The source feed's title. Follows the `metadata.data.title` convention.
+    pub title: Option<String>,
+    /// The source feed's description or subtitle.
+    pub description: Option<String>,
+    /// The source feed's website.
+    pub link: Option<String>,
+    /// The URL the source feed was imported from.
+    pub source_url: String,
+}
+
+/// The [`Metadata::data`] of an item, for kind [`RSS_ITEM_KIND`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RssItemMetadata {
+    /// The entry's title. Follows the `metadata.data.title` convention.
+    pub title: Option<String>,
+    /// When the entry was published, as RFC 3339.
+    pub published: Option<String>,
+}
+
+/// The [`FeedItem::data`] of an item, for kind [`RSS_ITEM_KIND`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RssItemData {
+    /// Identifies the source entry: its `guid` or Atom `id`, otherwise derived from its link and
+    /// title, otherwise from its content. Used to tell which entries are already imported.
+    pub source_id: String,
+    /// The entry's web page.
+    pub link: Option<String>,
+    /// The entry's summary or description, usually HTML.
+    pub summary: Option<String>,
+    /// The entry's full content, usually HTML.
+    pub content: Option<String>,
+    /// The entry's enclosures, stored in the peer's [`KeyedBlobs`](hyperrss::KeyedBlobs).
+    pub enclosures: Vec<StoredEnclosure>,
+}
+
+/// An enclosure (podcast audio, video) stored in [`KeyedBlobs`](hyperrss::KeyedBlobs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredEnclosure {
+    /// The key it is stored under: the lowercase hex SHA-256 of its bytes. Look it up with
+    /// [`KeyedBlobs::get_id`](hyperrss::KeyedBlobs::get_id).
+    pub blob_key: String,
+    /// Its MIME type, as the source feed declared it.
+    pub content_type: Option<String>,
+    /// Its size in bytes, as downloaded.
+    pub byte_length: u64,
+    /// Where it was downloaded from.
+    pub original_url: String,
+}
+
+/// What one [`RssImporter::import_once`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// The items appended, oldest first.
+    pub appended: Vec<ItemKey>,
+    /// Whether the feed's metadata changed.
+    pub metadata_updated: bool,
+}
+
+/// Imports one source feed into a writer [`Peer`]'s feed. See the [crate docs](crate).
+#[derive(Debug)]
+pub struct RssImporter<'peer> {
+    peer: &'peer Peer,
+    source_url: String,
+    options: ImportOptions,
+    http: reqwest::Client,
+    /// [`RssItemData::source_id`] of every RSS item in the feed.
+    imported_source_ids: HashSet<String>,
+}
+
+impl<'peer> RssImporter<'peer> {
+    /// An importer of the feed at `source_url` into `peer`, which must be a writer. Reads the
+    /// whole feed once, to learn which source entries are already imported.
+    ///
+    /// # Errors
+    /// [`ImportError::WrongFeedKind`] if the feed already has a feed kind other than
+    /// [`RSS_FEED_KIND`], and [`ImportError::UnsupportedKindVersion`] if the feed, or an RSS item
+    /// in it, is of a newer version than this crate knows. Nothing is written in either case.
+    pub async fn open(
+        peer: &'peer Peer,
+        source_url: impl Into<String>,
+        options: ImportOptions,
+    ) -> Result<Self, ImportError> {
+        if !peer.is_writer() {
+            return Err(ImportError::NotWriter);
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(options.connect_timeout)
+            .read_timeout(options.read_timeout)
+            .build()
+            .map_err(ImportError::HttpClient)?;
+        check_feed_kind(peer).await?;
+        let imported_source_ids = imported_source_ids(peer).await?;
+        debug!(
+            already_imported = imported_source_ids.len(),
+            "opened RSS importer"
+        );
+        Ok(Self {
+            peer,
+            source_url: source_url.into(),
+            options,
+            http,
+            imported_source_ids,
+        })
+    }
+
+    /// Fetch the source feed once, update the feed's metadata if it changed, and append the new
+    /// entries with their enclosures.
+    ///
+    /// # Errors
+    /// On an error the entries before it stay imported, oldest first. A failed enclosure
+    /// download stops the pass at its entry, so the next call resumes from that entry.
+    pub async fn import_once(&mut self) -> Result<ImportReport, ImportError> {
+        let body = self.download(&self.source_url).await?;
+        let source = parse_source_feed(&body, &self.source_url)?;
+        let mut report = ImportReport {
+            metadata_updated: self.update_metadata(&source).await?,
+            ..ImportReport::default()
+        };
+
+        let new_entries = self.new_entries_oldest_first(&source);
+        info!(
+            source_url = %self.source_url,
+            entries = source.entries.len(),
+            new = new_entries.len(),
+            "fetched source feed"
+        );
+        for (source_id, entry) in new_entries {
+            let item = self.item_from_entry(source_id.clone(), entry).await?;
+            self.peer.feed().append(&item).await?;
+            self.imported_source_ids.insert(source_id);
+            report.appended.push(item.key());
+        }
+        Ok(report)
+    }
+
+    async fn download(&self, url: &str) -> Result<Vec<u8>, ImportError> {
+        let to_error = |source| ImportError::Download {
+            url: url.to_string(),
+            source,
+        };
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(to_error)?;
+        Ok(response.bytes().await.map_err(to_error)?.to_vec())
+    }
+
+    /// Set the feed's metadata from `source`, unless it is already that. Returns whether it
+    /// changed.
+    async fn update_metadata(&self, source: &SourceFeed) -> Result<bool, ImportError> {
+        let data = RssFeedMetadata {
+            title: source.title.as_ref().map(|text| text.content.clone()),
+            description: source.description.as_ref().map(|text| text.content.clone()),
+            link: source.links.first().map(|link| link.href.clone()),
+            source_url: self.source_url.clone(),
+        };
+        let metadata = Metadata::new(
+            Kind::new(RSS_FEED_KIND, RSS_FEED_KIND_VERSION),
+            serde_json::to_value(&data)?,
+        );
+        if self.peer.feed().metadata().await?.as_ref() == Some(&metadata) {
+            return Ok(false);
+        }
+        self.peer.feed().set_metadata(&metadata).await?;
+        Ok(true)
+    }
+
+    /// The entries to import, with their source ids, oldest first. See the [crate docs](crate).
+    fn new_entries_oldest_first<'source>(
+        &self,
+        source: &'source SourceFeed,
+    ) -> Vec<(String, &'source Entry)> {
+        let mut new_entries: Vec<(String, &Entry)> = Vec::new();
+        for entry in entries_newest_first(source) {
+            let Some(source_id) = source_id(entry) else {
+                warn!("skipping an entry with no guid, link, title or content to identify it by");
+                continue;
+            };
+            if self.imported_source_ids.contains(&source_id) {
+                break;
+            }
+            new_entries.push((source_id, entry));
+        }
+        if let Some(max_new_items) = self.options.max_new_items {
+            new_entries.truncate(max_new_items);
+        }
+        new_entries.reverse();
+        new_entries
+    }
+
+    async fn item_from_entry(
+        &self,
+        source_id: String,
+        entry: &Entry,
+    ) -> Result<FeedItem, ImportError> {
+        let mut enclosures = Vec::new();
+        for (url, content_type) in enclosure_urls(entry) {
+            enclosures.push(self.store_enclosure(url, content_type).await?);
+        }
+        let metadata = RssItemMetadata {
+            title: entry.title.as_ref().map(|text| text.content.clone()),
+            published: entry.published.map(|published| published.to_rfc3339()),
+        };
+        let data = RssItemData {
+            source_id,
+            link: entry.links.first().map(|link| link.href.clone()),
+            summary: entry.summary.as_ref().map(|text| text.content.clone()),
+            content: entry
+                .content
+                .as_ref()
+                .and_then(|content| content.body.clone()),
+            enclosures,
+        };
+        Ok(FeedItem::new(
+            Metadata::new(
+                Kind::new(RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION),
+                serde_json::to_value(&metadata)?,
+            ),
+            serde_json::to_value(&data)?,
+        ))
+    }
+
+    /// Download the enclosure at `url` into the keyed blobs, unless the same bytes are already
+    /// there.
+    async fn store_enclosure(
+        &self,
+        url: String,
+        content_type: Option<String>,
+    ) -> Result<StoredEnclosure, ImportError> {
+        let bytes = self.download(&url).await?;
+        let blob_key = data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes));
+        let newly_stored = self
+            .peer
+            .keyed_blobs()
+            .maybe_put(blob_key.as_bytes(), &bytes)
+            .await?
+            .is_some();
+        debug!(%url, %blob_key, bytes = bytes.len(), newly_stored, "stored enclosure");
+        Ok(StoredEnclosure {
+            blob_key,
+            content_type,
+            byte_length: bytes.len() as u64,
+            original_url: url,
+        })
+    }
+}
+
+/// Check that `peer`'s feed is one this importer may write to: one with no feed kind yet, or of
+/// [`RSS_FEED_KIND`] at a version this crate knows.
+async fn check_feed_kind(peer: &Peer) -> Result<(), ImportError> {
+    let Some(metadata) = peer.feed().metadata().await? else {
+        return Ok(());
+    };
+    let kind = metadata.kind;
+    if kind.name != RSS_FEED_KIND {
+        return Err(ImportError::WrongFeedKind { found: kind });
+    }
+    if kind.version > RSS_FEED_KIND_VERSION {
+        return Err(ImportError::UnsupportedKindVersion { kind });
+    }
+    Ok(())
+}
+
+/// The [`RssItemData::source_id`] of every RSS item in `peer`'s feed. Items of other kinds are
+/// skipped: the schema leaves those to each reader, and this one only needs its own.
+async fn imported_source_ids(peer: &Peer) -> Result<HashSet<String>, ImportError> {
+    let mut source_ids = HashSet::new();
+    let mut items = Box::pin(peer.feed().oldest_first().await?);
+    while let Some(item) = items.next().await {
+        let item = item?;
+        if item.metadata.kind.name != RSS_ITEM_KIND {
+            continue;
+        }
+        // A newer importer wrote it, in a shape this one cannot read. Reading it as this version
+        // would misread it, and skipping it would import its entry again.
+        if item.metadata.kind.version > RSS_ITEM_KIND_VERSION {
+            return Err(ImportError::UnsupportedKindVersion {
+                kind: item.metadata.kind,
+            });
+        }
+        let data: RssItemData = serde_json::from_value(item.data.clone()).map_err(|source| {
+            ImportError::InvalidStoredItem {
+                key: item.key(),
+                source,
+            }
+        })?;
+        source_ids.insert(data.source_id);
+    }
+    Ok(source_ids)
+}
+
+/// Parse `body`, giving entries without an id one derived from their link and title, or from
+/// `source_url` and their title. Entries with neither get an empty id, filled in from their
+/// content by [`source_id`]. This replaces `feed-rs`'s own fallback, whose last resort is a random
+/// id, which would make such an entry look new on every poll.
+fn parse_source_feed(body: &[u8], source_url: &str) -> Result<SourceFeed, ImportError> {
+    let parser = feed_rs::parser::Builder::new()
+        .base_uri(Some(source_url))
+        .id_generator(id_from_link_or_title)
+        .build();
+    Ok(parser.parse(body)?)
+}
+
+fn id_from_link_or_title(links: &[Link], title: &Option<Text>, source_url: Option<&str>) -> String {
+    let title = title.as_ref().map(|text| text.content.as_str());
+    match (links.first(), title, source_url) {
+        (Some(link), _, _) => hash_of(&["link", &link.href, title.unwrap_or_default()]),
+        (None, Some(title), Some(source_url)) => hash_of(&["title", source_url, title]),
+        _ => String::new(),
+    }
+}
+
+/// The entry's id, or for an entry [`parse_source_feed`] could not give one, a hash of its
+/// content. `None` for an entry with nothing at all to identify it by.
+fn source_id(entry: &Entry) -> Option<String> {
+    if !entry.id.is_empty() {
+        return Some(entry.id.clone());
+    }
+    let summary = entry.summary.as_ref().map(|text| text.content.as_str());
+    let content = entry
+        .content
+        .as_ref()
+        .and_then(|content| content.body.as_deref());
+    let published = entry.published.map(|published| published.to_rfc3339());
+    let enclosures: Vec<String> = enclosure_urls(entry).map(|(url, _)| url).collect();
+    let parts = [
+        summary.unwrap_or_default(),
+        content.unwrap_or_default(),
+        published.as_deref().unwrap_or_default(),
+        &enclosures.join("\n"),
+    ];
+    if parts.iter().all(|part| part.is_empty()) {
+        return None;
+    }
+    Some(hash_of(&[&["content"], &parts[..]].concat()))
+}
+
+/// Lowercase hex SHA-256 of `parts`, each length-prefixed so that no two lists of parts collide.
+fn hash_of(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
+}
+
+/// `source`'s entries, newest first: by published date when every entry has one, otherwise as the
+/// source lists them.
+fn entries_newest_first(source: &SourceFeed) -> Vec<&Entry> {
+    let mut entries: Vec<&Entry> = source.entries.iter().collect();
+    if entries.iter().all(|entry| entry.published.is_some()) {
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.published));
+    }
+    entries
+}
+
+/// The URL and declared MIME type of each of `entry`'s enclosures, each URL once. `feed-rs` puts
+/// RSS `<enclosure>`s, Media RSS content and Atom `rel="enclosure"` links in `entry.media`, and
+/// many podcast feeds list every episode both as an `<enclosure>` and as `<media:content>`.
+fn enclosure_urls(entry: &Entry) -> impl Iterator<Item = (String, Option<String>)> + '_ {
+    let mut seen_urls = HashSet::new();
+    entry
+        .media
+        .iter()
+        .flat_map(|media| &media.content)
+        .filter_map(move |content| {
+            let url = content.url.as_ref()?.to_string();
+            if !seen_urls.insert(url.clone()) {
+                return None;
+            }
+            Some((url, content.content_type.as_ref().map(ToString::to_string)))
+        })
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn parse(xml: &str) -> SourceFeed {
+        parse_source_feed(xml.as_bytes(), "https://example.com/feed.xml").unwrap()
+    }
+
+    const NO_IDS: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>
+        <item><title>no guid</title><link>https://example.com/2</link></item>
+        <item><title>title only</title></item>
+        <item><description>content only</description></item>
+        <item></item>
+        </channel></rss>"#;
+
+    /// `feed-rs`'s own last resort is a random id, so an entry would look new on every poll.
+    #[test]
+    fn entries_without_a_guid_get_the_same_id_on_every_parse() {
+        let ids = |feed: &SourceFeed| -> Vec<Option<String>> {
+            feed.entries.iter().map(source_id).collect()
+        };
+        let (first, second) = (parse(NO_IDS), parse(NO_IDS));
+        assert_eq!(ids(&first), ids(&second));
+        let ids = ids(&first);
+        assert!(ids[..3].iter().all(Option::is_some), "{ids:?}");
+        assert_eq!(ids[3], None, "an empty entry has nothing to identify it by");
+    }
+
+    #[test]
+    fn a_guid_is_used_as_the_source_id() {
+        let feed = parse(
+            r#"<rss version="2.0"><channel><title>T</title>
+            <item><title>x</title><guid>abc-123</guid></item></channel></rss>"#,
+        );
+        assert_eq!(source_id(&feed.entries[0]).as_deref(), Some("abc-123"));
+    }
+
+    #[test]
+    fn entries_with_dates_are_put_newest_first_whatever_the_document_order() {
+        let feed = parse(
+            r#"<rss version="2.0"><channel><title>T</title>
+            <item><guid>old</guid><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>
+            <item><guid>new</guid><pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>
+            </channel></rss>"#,
+        );
+        let ids: Vec<&str> = entries_newest_first(&feed)
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["new", "old"]);
+    }
+
+    /// Seen on a real podcast feed (Skeptoid): without this, every episode is downloaded twice.
+    #[test]
+    fn an_enclosure_also_listed_as_media_content_is_found_once() {
+        let feed = parse(
+            r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel>
+            <title>T</title><item><guid>a</guid>
+            <enclosure url="https://example.com/a.mp3" length="3" type="audio/mpeg"/>
+            <media:content url="https://example.com/a.mp3" fileSize="3" type="audio/mpeg"/>
+            </item></channel></rss>"#,
+        );
+        let urls: Vec<String> = enclosure_urls(&feed.entries[0])
+            .map(|(url, _)| url)
+            .collect();
+        assert_eq!(urls, ["https://example.com/a.mp3"]);
+    }
+
+    #[test]
+    fn rss_enclosures_are_found() {
+        let feed = parse(
+            r#"<rss version="2.0"><channel><title>T</title><item><guid>a</guid>
+            <enclosure url="https://example.com/a.mp3" length="3" type="audio/mpeg"/>
+            </item></channel></rss>"#,
+        );
+        let enclosures: Vec<_> = enclosure_urls(&feed.entries[0]).collect();
+        assert_eq!(
+            enclosures,
+            [(
+                "https://example.com/a.mp3".to_string(),
+                Some("audio/mpeg".to_string())
+            )]
+        );
+    }
+}

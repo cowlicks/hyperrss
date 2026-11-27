@@ -4,6 +4,8 @@ A Cargo workspace. Each crate is a directory at the top level:
 
 - `hyperrss/`: the library. A feed is 4 Hypercores (`keys`, `feed`, `blobKeys`, `blobs`) in one
   `Corestore`, with `Peer` to read, write and replicate it, and DHT discovery through `hyperswarm`.
+- `import/` (`hyperrss-import`): mirrors an RSS or Atom feed into a hyperrss feed, downloading
+  enclosures (podcast audio, video) into the feed's blobs, and re-polls for new entries.
 
 The root `Cargo.toml` holds the `[patch.crates-io]` entries pointing at local checkouts of
 unreleased crates. Patches only take effect in the workspace root, so every crate shares them.
@@ -32,6 +34,15 @@ cargo run -p hyperrss --example bootstrap                        # prints 127.0.
 cargo run -p hyperrss --example publish   -- ./store-a myfeed    --bootstrap 127.0.0.1:PORT
 cargo run -p hyperrss --example subscribe -- ./store-b <feed-id> --bootstrap 127.0.0.1:PORT
 ```
+
+To mirror a real RSS or Atom feed instead of `publish`'s generated items:
+
+```sh
+cargo run -p hyperrss-import --example import -- ./store-a mypodcast https://example.com/feed.xml
+```
+
+It imports the newest 5 entries (`--max-new-items`), re-polls every 10 minutes
+(`--interval-secs`), and takes `--bootstrap` like the others.
 
 Set `RUST_LOG=hyperrss=debug,hyperswarm=debug` to watch discovery happen.
 
