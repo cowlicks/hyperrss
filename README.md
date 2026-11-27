@@ -6,6 +6,9 @@ A Cargo workspace. Each crate is a directory at the top level:
   `Corestore`, with `Peer` to read, write and replicate it, and DHT discovery through `hyperswarm`.
 - `import/` (`hyperrss-import`): mirrors an RSS or Atom feed into a hyperrss feed, downloading
   enclosures (podcast audio, video) into the feed's blobs, and re-polls for new entries.
+- `aggregator/` (`hyperrss-aggregator`): follows hyperrss feeds and serves each as plain RSS on a
+  local HTTP port, streaming enclosures from the peer-to-peer network with HTTP Range support, so
+  existing podcast and feed apps can subscribe to them.
 
 How a feed is laid out on its Hypercores, at the level another implementation needs, is in
 [`SCHEMA.md`](./SCHEMA.md).
@@ -46,6 +49,17 @@ cargo run -p hyperrss-import --example import -- ./store-a mypodcast https://exa
 
 It imports the newest 5 entries (`--max-new-items`), re-polls every 10 minutes
 (`--interval-secs`), and takes `--bootstrap` like the others.
+
+To listen in an existing podcast or feed app, run the aggregator, following the feed id:
+
+```sh
+cargo run -p hyperrss-aggregator -- ./aggregator-store --follow <feed-id> --bootstrap 127.0.0.1:PORT
+```
+
+It prints an `http://127.0.0.1:8080/feeds/<feed-id>/rss.xml` URL to subscribe to (`--listen`
+changes the address; followed feeds are remembered). This works with apps that fetch feeds on
+the same machine or network, such as gPodder, VLC or AntennaPod, but not with apps that poll feeds
+from their own servers, such as Apple Podcasts.
 
 Set `RUST_LOG=hyperrss=debug,hyperswarm=debug` to watch discovery happen.
 

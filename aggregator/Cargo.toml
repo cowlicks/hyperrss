@@ -1,0 +1,25 @@
+[package]
+name = "hyperrss-aggregator"
+version = "0.1.0"
+edition = "2024"
+description = "Follow hyperrss feeds and serve them as plain RSS to existing podcast and feed apps"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+hyperrss = { path = "../hyperrss" }
+# For the RSS kinds' types (`RssFeedMetadata`, `RssItemData`, ...), which are defined there.
+hyperrss-import = { path = "../import" }
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+corestore = { path = "../../store" }
+futures-lite = "2"
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+hyperdht = { path = "../../swarm/hdht" }
+reqwest = { version = "0.12", default-features = false }
+tempfile = "3.10.0"
