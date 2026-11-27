@@ -4,14 +4,14 @@
 //! into one [`Peer`]: it's a writer when the underlying Hypercore's key pair carries a secret
 //! key, and a read-only reader otherwise.
 //!
-//! A full peer is 4 named cores (`keys`, `feed`, `blobKeys`, `blobs` in JS). The `keys` core is
+//! A full peer is 4 cores (`keys`, `feed`, `blob_keys`, `blobs`; see `SCHEMA.md`). The `keys` core is
 //! bootstrap/discovery indirection: a [`Peer::writer`] writes its other 3 cores' public keys into
 //! it once; a [`Peer::reader`] only needs to know the `keys` core's public key up front, and
 //! learns the rest by replicating and reading it — mirroring JS `writer.js`'s bootstrap append and
 //! `reader.js`'s `keysCore.get(0)`.
 //!
 //! All 4 cores replicate over one physical connection, multiplexed via
-//! [`Corestore::replicate`] — a [`Peer::reader`] can open the `feed`/`blobKeys`/`blobs` cores
+//! [`Corestore::replicate`] — a [`Peer::reader`] can open the `feed`/`blob_keys`/`blobs` cores
 //! *after* the connection is already running (once it learns their keys from the `keys` core),
 //! and they still attach to that same connection automatically.
 
@@ -85,29 +85,29 @@ pub enum PeerError {
     InvalidPublicKey(#[from] signature::Error),
 }
 
-/// The public keys of a [`Peer`]'s `feed`, `blobKeys`, and `blobs` cores — the payload of the
+/// The public keys of a [`Peer`]'s `feed`, `blob_keys`, and `blobs` cores — the payload of the
 /// `keys` core's bootstrap entry (JS: `writer.js`'s `keys.append({ keys: {...} })`).
 #[derive(Debug, Clone, Copy)]
 pub struct PeerKeys {
     /// The feed core's public key.
     pub feed: VerifyingKey,
-    /// The `blobKeys` core's public key.
+    /// The `blob_keys` core's public key.
     pub blob_keys: VerifyingKey,
     /// The `blobs` core's public key.
     pub blobs: VerifyingKey,
 }
 
-/// On-the-wire (JSON) shape of [`PeerKeys`], matching JS's `encodedStrFromBuffer`/
-/// `bufferFromEncodedStr` (`base64url`-encoded public keys).
+/// On-the-wire (JSON) shape of [`PeerKeys`]. The keys are `base64url`-encoded as JS's
+/// `encodedStrFromBuffer`/`bufferFromEncodedStr` do, but the field names are snake_case
+/// (`blob_keys`, where JS writes `blobKeys`), as everywhere in hrss's schema (`SCHEMA.md`).
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RawPeerKeys {
     feed: String,
     blob_keys: String,
     blobs: String,
 }
 
-/// The `keys` core's bootstrap entry: `{ "keys": { "feed": ..., "blobKeys": ..., "blobs": ... } }`.
+/// The `keys` core's bootstrap entry: `{ "keys": { "feed": ..., "blob_keys": ..., "blobs": ... } }`.
 #[derive(Debug, Serialize, Deserialize)]
 struct KeysEntry {
     keys: RawPeerKeys,
@@ -215,7 +215,7 @@ impl Peer {
     /// Bootstrap a reader from just the `keys` core's public key: opens that core, starts
     /// multiplexed replication over `stream` (see [`Peer::add_stream`]), then waits for the
     /// writer's bootstrap entry to learn the other 3 cores' public keys (JS: `reader.js`'s
-    /// `keysCore.get(0)`). The `feed`/`blobKeys`/`blobs` cores, opened only *after* this point,
+    /// `keysCore.get(0)`). The `feed`/`blob_keys`/`blobs` cores, opened only *after* this point,
     /// attach to this same already-running connection automatically — no extra streams needed.
     ///
     /// This waits with no internal timeout, matching JS's plain `await`; wrap the call in
@@ -235,7 +235,7 @@ impl Peer {
         Self::from_keys(store, keys_core, keys).await
     }
 
-    /// Open the `feed`/`blobKeys`/`blobs` cores named by a bootstrap entry just read off the
+    /// Open the `feed`/`blob_keys`/`blobs` cores named by a bootstrap entry just read off the
     /// `keys` core. They attach to the already-running connection automatically, so this
     /// needs no stream of its own.
     pub(crate) async fn from_keys(
@@ -290,7 +290,7 @@ impl Peer {
         self.keys.feed
     }
 
-    /// The public keys of this peer's `feed`, `blobKeys`, and `blobs` cores.
+    /// The public keys of this peer's `feed`, `blob_keys`, and `blobs` cores.
     pub fn public_keys(&self) -> PeerKeys {
         self.keys
     }
@@ -455,7 +455,7 @@ pub(crate) mod test {
     }
 
     /// Connect a fresh writer and reader `Peer` over one multiplexed connection, carrying all
-    /// 4 cores (`keys`, `feed`, `blobKeys`, `blobs`).
+    /// 4 cores (`keys`, `feed`, `blob_keys`, `blobs`).
     pub(crate) async fn connected_writer_and_reader()
     -> Result<(Peer, Peer), Box<dyn std::error::Error>> {
         let writer = unconnected_writer().await?;
@@ -594,6 +594,29 @@ pub(crate) mod test {
         let writer = unconnected_writer().await?;
         assert!(!writer.update(update_options_with_timeout()).await?);
         Ok(())
+    }
+
+    /// This is the stored format (`SCHEMA.md`, layer 3), so changing it breaks every existing feed.
+    #[test]
+    fn the_keys_entry_serializes_to_the_documented_shape() {
+        let key = VerifyingKey::from_bytes(&[
+            215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58, 14, 225, 114,
+            243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26,
+        ])
+        .expect("a valid public key");
+        let keys = PeerKeys {
+            feed: key,
+            blob_keys: key,
+            blobs: key,
+        };
+        let encoded = encode_public_key(&key);
+        assert_eq!(
+            serde_json::to_value(KeysEntry {
+                keys: RawPeerKeys::from(&keys),
+            })
+            .unwrap(),
+            json!({"keys": {"feed": encoded, "blob_keys": encoded, "blobs": encoded}})
+        );
     }
 
     /// An in-memory writable core standing in for a writer's `keys` core.

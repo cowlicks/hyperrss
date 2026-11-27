@@ -1,7 +1,7 @@
 //! Port of [`KeyedBlobs`] from `js/hyper-rss/peer/src/blobs.js`.
 //!
-//! Pairs a `blobKeys` [`Hyperbee`] (an index mapping an application key to a [`PutBlob`] id) with
-//! a `blobs` [`Hyperblobs`] (the raw, block-chunked byte storage the id points into). `blobKeys`
+//! Pairs a `blob_keys` [`Hyperbee`] (an index mapping an application key to a [`PutBlob`] id) with
+//! a `blobs` [`Hyperblobs`] (the raw, block-chunked byte storage the id points into). `blob_keys`
 //! never holds blob bytes, only the id needed to locate them in `blobs`.
 
 use futures_lite::{Stream, StreamExt};
@@ -16,7 +16,7 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum KeyedBlobsError {
-    /// An error from the `blobKeys` [`Hyperbee`].
+    /// An error from the `blob_keys` [`Hyperbee`].
     #[error("error from hyperbee: {0}")]
     Hyperbee(#[from] HyperbeeError),
     /// An error from the `blobs` [`Hyperblobs`].
@@ -28,12 +28,12 @@ pub enum KeyedBlobsError {
     /// A stored blob id failed to decode as JSON.
     #[error("error decoding blob id for key {0:?}: {1}")]
     Decode(Vec<u8>, serde_json::Error),
-    /// A key in `blobKeys` had no associated blob id.
+    /// A key in `blob_keys` had no associated blob id.
     #[error("key {0:?} has no associated blob id")]
     MissingBlobId(Vec<u8>),
 }
 
-/// A content-addressed, keyed blob store built on one `blobKeys` [`Hyperbee`] and one `blobs`
+/// A content-addressed, keyed blob store built on one `blob_keys` [`Hyperbee`] and one `blobs`
 /// [`Hyperblobs`]. See the [module docs](self) for the storage layout.
 #[derive(Debug)]
 pub struct KeyedBlobs {
@@ -42,7 +42,7 @@ pub struct KeyedBlobs {
 }
 
 impl KeyedBlobs {
-    /// Wrap a `blobKeys` and `blobs` [`Hypercore`] as a [`KeyedBlobs`].
+    /// Wrap a `blob_keys` and `blobs` [`Hypercore`] as a [`KeyedBlobs`].
     pub fn from_hypercores(
         blob_keys: Hypercore,
         blobs: Hypercore,
@@ -52,7 +52,7 @@ impl KeyedBlobs {
         Ok(Self { keys, blobs })
     }
 
-    /// Fetch the newest state of the `blobKeys` and `blobs` Hypercores from connected peers,
+    /// Fetch the newest state of the `blob_keys` and `blobs` Hypercores from connected peers,
     /// returning whether either grew. See [`Peer::update`](crate::Peer::update) for what this does
     /// and does not guarantee.
     pub async fn update(&self, options: UpdateOptions) -> Result<bool, HypercoreError> {
@@ -71,6 +71,8 @@ impl KeyedBlobs {
     /// Store `blob` under `key`, unconditionally. Returns the id used to fetch it again.
     pub async fn put(&self, key: &[u8], blob: &[u8]) -> Result<PutBlob, KeyedBlobsError> {
         let id = self.blobs.put(blob, &PutOptions::default()).await?;
+        // `PutBlob`'s own serialization, camelCase to match JS Hyperblobs: the one exception to
+        // snake_case in hrss's schema (`SCHEMA.md`, layer 3).
         let id_bytes = serde_json::to_vec(&id).expect("PutBlob always serializes");
         self.keys.put(key, Some(&id_bytes)).await?;
         Ok(id)
@@ -160,7 +162,7 @@ impl KeyedBlobs {
         }
     }
 
-    /// Stream all keys in `blobKeys`, in ascending key order.
+    /// Stream all keys in `blob_keys`, in ascending key order.
     pub async fn key_stream<'a>(
         &self,
     ) -> Result<impl Stream<Item = Result<Vec<u8>, KeyedBlobsError>> + 'a, KeyedBlobsError> {
@@ -168,7 +170,7 @@ impl KeyedBlobs {
         Ok(stream.map(|kv| Ok(kv?.key)))
     }
 
-    /// Collect all keys in `blobKeys`, in ascending key order.
+    /// Collect all keys in `blob_keys`, in ascending key order.
     pub async fn get_keys(&self) -> Result<Vec<Vec<u8>>, KeyedBlobsError> {
         let mut stream = Box::pin(self.key_stream().await?);
         let mut out = vec![];
@@ -467,6 +469,32 @@ mod test {
             .update(update_options_with_timeout())
             .await?;
         assert!(grew);
+        Ok(())
+    }
+
+    /// This is the stored format (`SCHEMA.md`, layer 3), so changing it breaks every existing feed.
+    #[tokio::test]
+    async fn a_blob_id_is_stored_as_putblobs_camel_case_json() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let id = keyed_blobs.put(b"key", b"some bytes").await?;
+
+        let (_, stored) = keyed_blobs
+            .keys
+            .get(b"key")
+            .await?
+            .expect("the key was put");
+        let stored: serde_json::Value =
+            serde_json::from_slice(&stored.expect("the key has a value")).expect("stored as JSON");
+
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "byteOffset": id.byte_offset,
+                "blockOffset": id.block_offset,
+                "blockLength": id.block_length,
+                "byteLength": 10,
+            })
+        );
         Ok(())
     }
 
