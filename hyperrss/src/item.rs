@@ -80,6 +80,16 @@ impl std::fmt::Display for ItemKey {
     }
 }
 
+/// Parses the form [`Display`](std::fmt::Display) writes: a hyphenated UUID, as in an item's
+/// stored `key` field.
+impl std::str::FromStr for ItemKey {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s).map(Self)
+    }
+}
+
 /// A single item in a [`Feed`](crate::Feed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedItem {
@@ -132,6 +142,13 @@ mod test {
     fn an_item_key_round_trips_through_its_bytes() {
         let key = item().key();
         assert_eq!(ItemKey::from_bytes(key.as_bytes()), Some(key));
+    }
+
+    #[test]
+    fn an_item_key_round_trips_through_its_string_form() {
+        let key = item().key();
+        assert_eq!(key.to_string().parse::<ItemKey>().ok(), Some(key));
+        assert!("not a key".parse::<ItemKey>().is_err());
     }
 
     #[test]

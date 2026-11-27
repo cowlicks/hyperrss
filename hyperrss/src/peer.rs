@@ -225,13 +225,35 @@ impl Peer {
         keys_core_public_key: VerifyingKey,
         stream: impl CipherTrait + 'static,
     ) -> Result<Self, PeerError> {
-        let keys_core = store.get_from_verifying_key(&keys_core_public_key).await?;
         // TODO(spawn): tracked in ../../TODO.md alongside the other `add_stream` spawn sites.
         tokio::spawn(store.replicate(stream));
+        Self::reader_on_store(store, keys_core_public_key, None).await
+    }
 
-        // Waits for replication to start and deliver the block, however long that takes.
-        let block_zero = keys_core.get(0).await?;
-        let keys = decode_keys_entry(block_zero)?;
+    /// A reader for the feed whose `keys` core has this public key, replicated by whatever
+    /// already replicates `store`: an aggregator's shared
+    /// [`SwarmReplication`](crate::SwarmReplication), for example, after joining
+    /// [`topic_for_keys_core`]. Waits for the writer's bootstrap entry (JS: `reader.js`'s
+    /// `keysCore.get(0)`), then opens the other three cores, which attach to that replication.
+    ///
+    /// `timeout` of `None` waits forever. Hitting it is a [`PeerError::DiscoveryTimeout`].
+    pub async fn reader_on_store(
+        store: &Corestore,
+        keys_core_public_key: VerifyingKey,
+        timeout: Option<Duration>,
+    ) -> Result<Self, PeerError> {
+        let keys_core = store.get_from_verifying_key(&keys_core_public_key).await?;
+        let start = Instant::now();
+        let block_zero = keys_core
+            .get_with_options(
+                0,
+                GetOptions {
+                    wait: true,
+                    timeout,
+                },
+            )
+            .await;
+        let keys = keys_from_block_zero(&keys_core, block_zero, start)?;
         Self::from_keys(store, keys_core, keys).await
     }
 
@@ -382,6 +404,16 @@ pub(crate) async fn await_keys_entry(
             _ = refresh_interval.tick() => refresh(),
         }
     };
+    keys_from_block_zero(keys_core, block_zero, start)
+}
+
+/// The keys in a waiting `get` of the `keys` core's block 0, begun at `start`. A hypercore
+/// timeout becomes [`PeerError::DiscoveryTimeout`].
+fn keys_from_block_zero(
+    keys_core: &Hypercore,
+    block_zero: Result<Option<Vec<u8>>, HypercoreError>,
+    start: Instant,
+) -> Result<PeerKeys, PeerError> {
     match block_zero {
         Err(HypercoreError::Timeout { .. }) => Err(PeerError::DiscoveryTimeout {
             elapsed: start.elapsed(),

@@ -23,11 +23,15 @@ pub use keyed_blobs::{KeyedBlobs, KeyedBlobsError};
 pub use peer::{
     Peer, PeerError, PeerKeys, decode_public_key, encode_public_key, topic_for_keys_core,
 };
-pub use swarm::DiscoveryOptions;
+pub use swarm::{DiscoveryOptions, SwarmReplication};
 // Re-exported so downstream crates can build and configure a swarm without depending on
 // `hyperswarm` themselves.
-pub use hyperswarm::{DhtConfig, Swarm, SwarmConfig, Topic};
+pub use hyperswarm::{DhtConfig, JoinOpts, Swarm, SwarmConfig, Topic};
 // Re-exported because it is the argument of [`Peer::update`].
 pub use hypercore::replication::UpdateOptions;
 // Re-exported because it is how `KeyedBlobs::get_range` and `range_stream` wait for blocks.
 pub use hypercore::GetOptions;
+// Re-exported because `decode_public_key` returns it and `Peer`'s constructors take it.
+pub use hypercore::VerifyingKey;
+// Re-exported because `KeyedBlobs::get_id` returns it and `get_range` takes it.
+pub use hyperblobs::PutBlob;

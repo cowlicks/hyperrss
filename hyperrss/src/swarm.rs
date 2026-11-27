@@ -81,33 +81,30 @@ impl DiscoveryOptions {
     }
 }
 
-/// A peer's participation in the DHT: the swarm, the task driving it, the task turning swarm
-/// connections into [`Corestore::replicate`] futures, and those futures' handles.
+/// Replication of one [`Corestore`] over everything a [`Swarm`] connects to: the task driving the
+/// swarm, the task turning its connections into [`Corestore::replicate`] futures, and those
+/// futures' handles. It joins no topic itself: call [`Swarm::join`] on
+/// [`SwarmReplication::swarm`] for each feed to find peers for. That is what lets one swarm serve
+/// many feeds, as an aggregator following several does.
 ///
-/// Dropping this leaves the topic and aborts every task it started.
-pub(crate) struct Discovery {
+/// Dropping this aborts every task it started.
+pub struct SwarmReplication {
     swarm: Swarm,
-    topic: Topic,
     driver: JoinHandle<()>,
     connections: JoinHandle<()>,
     replications: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
-impl std::fmt::Debug for Discovery {
+impl std::fmt::Debug for SwarmReplication {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Discovery")
-            .field("topic", &self.topic)
+        f.debug_struct("SwarmReplication")
             .field("swarm", &self.swarm)
             .finish_non_exhaustive()
     }
 }
 
-impl Drop for Discovery {
+impl Drop for SwarmReplication {
     fn drop(&mut self) {
-        // `leave` is synchronous (it takes a std `RwLock`, with nothing to await), so it is
-        // safe here. It stops further announces and lookups but does *not* withdraw an
-        // existing announcement: `Swarm::leave` carries a `TODO: Unannounce if was server`.
-        self.swarm.leave(&self.topic);
         self.driver.abort();
         self.connections.abort();
         for handle in lock(&self.replications).drain(..) {
@@ -122,67 +119,112 @@ fn lock(handles: &Mutex<Vec<JoinHandle<()>>>) -> std::sync::MutexGuard<'_, Vec<J
     handles.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl SwarmReplication {
+    /// Start driving `swarm`, replicating `store` over every connection it makes. Takes the
+    /// swarm's one connection stream, so nothing else may call [`Swarm::connections`] on it.
+    pub fn start(store: &Corestore, swarm: Swarm) -> Self {
+        // Keeps the swarm running once `flush()` returns. The swarm wakes every task that polls
+        // it, so the order the driver and `flush()` start in does not matter.
+        let mut driving = swarm.clone();
+        let driver = tokio::spawn(async move { while driving.next().await.is_some() {} });
+
+        // Subscribed before any topic is joined, so no connection event is missed.
+        let mut conns = swarm.connections();
+        let replications: Arc<Mutex<Vec<JoinHandle<()>>>> = Default::default();
+
+        let loop_store = store.clone();
+        let loop_handles = replications.clone();
+        let connections = tokio::spawn(async move {
+            while let Some(event) = conns.next().await {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(e) => {
+                        warn!(error = %e, "swarm connection failed");
+                        continue;
+                    }
+                };
+                debug!(
+                    remote = ?event.remote_public_key,
+                    client = event.client,
+                    "replicating corestore over a new swarm connection"
+                );
+                let replicating = loop_store.replicate(event.connection);
+                // TODO(spawn): tracked in ../../TODO.md alongside the other `add_stream` spawn
+                // sites. Unlike those, this one keeps the handle so `Drop` can abort it, and
+                // logs the error instead of discarding it.
+                let handle = tokio::spawn(async move {
+                    if let Err(e) = replicating.await {
+                        warn!(error = %e, "replication over a swarm connection ended in error");
+                    }
+                });
+                let mut handles = lock(&loop_handles);
+                handles.retain(|h| !h.is_finished());
+                handles.push(handle);
+            }
+        });
+
+        Self {
+            swarm,
+            driver,
+            connections,
+            replications,
+        }
+    }
+
+    /// The swarm being replicated over. Join topics on it; do not call
+    /// [`Swarm::connections`], whose one stream this already owns.
+    pub fn swarm(&self) -> &Swarm {
+        &self.swarm
+    }
+}
+
+/// A single peer's participation in the DHT: replication over a swarm, plus the one topic it
+/// joined.
+///
+/// Dropping this leaves the topic, then aborts every task the replication started.
+pub(crate) struct Discovery {
+    replication: SwarmReplication,
+    topic: Topic,
+}
+
+impl std::fmt::Debug for Discovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Discovery")
+            .field("topic", &self.topic)
+            .field("replication", &self.replication)
+            .finish()
+    }
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        // `leave` is synchronous (it takes a std `RwLock`, with nothing to await), so it is
+        // safe here. It stops further announces and lookups but does *not* withdraw an
+        // existing announcement: `Swarm::leave` carries a `TODO: Unannounce if was server`.
+        self.replication.swarm.leave(&self.topic);
+    }
+}
+
 impl Discovery {
     /// Re-issue the topic query. `join` replaces the existing entry with a fresh
     /// `PeerDiscovery`, which is the only way to force one from outside `hyperswarm`:
     /// `PeerDiscovery::refresh` is public, but the map holding them is not.
     fn refresh(&self, opts: JoinOpts) {
         debug!(topic = ?self.topic, "re-issuing topic query");
-        self.swarm.join(self.topic, opts);
+        self.replication.swarm.join(self.topic, opts);
+    }
+
+    fn swarm(&self) -> &Swarm {
+        &self.replication.swarm
     }
 }
 
 /// Start driving `swarm`, replicating `store` over everything it connects to, and join
 /// `topic`.
 fn start_discovery(store: &Corestore, swarm: Swarm, topic: Topic, join: JoinOpts) -> Discovery {
-    // Keeps the swarm running once `flush()` returns. The swarm wakes every task that polls it,
-    // so the order the driver and `flush()` start in does not matter.
-    let mut driving = swarm.clone();
-    let driver = tokio::spawn(async move { while driving.next().await.is_some() {} });
-
-    // Subscribe before joining, so no connection event is missed.
-    let mut conns = swarm.connections();
-    let replications: Arc<Mutex<Vec<JoinHandle<()>>>> = Default::default();
-
-    let loop_store = store.clone();
-    let loop_handles = replications.clone();
-    let connections = tokio::spawn(async move {
-        while let Some(event) = conns.next().await {
-            let event = match event {
-                Ok(event) => event,
-                Err(e) => {
-                    warn!(error = %e, "swarm connection failed");
-                    continue;
-                }
-            };
-            debug!(
-                remote = ?event.remote_public_key,
-                client = event.client,
-                "replicating corestore over a new swarm connection"
-            );
-            let replicating = loop_store.replicate(event.connection);
-            // TODO(spawn): tracked in ../../TODO.md alongside the other `add_stream` spawn
-            // sites. Unlike those, this one keeps the handle so `Drop` can abort it, and
-            // logs the error instead of discarding it.
-            let handle = tokio::spawn(async move {
-                if let Err(e) = replicating.await {
-                    warn!(error = %e, "replication over a swarm connection ended in error");
-                }
-            });
-            let mut handles = lock(&loop_handles);
-            handles.retain(|h| !h.is_finished());
-            handles.push(handle);
-        }
-    });
-
-    swarm.join(topic, join);
-    Discovery {
-        swarm,
-        topic,
-        driver,
-        connections,
-        replications,
-    }
+    let replication = SwarmReplication::start(store, swarm);
+    replication.swarm.join(topic, join);
+    Discovery { replication, topic }
 }
 
 impl Peer {
@@ -203,7 +245,7 @@ impl Peer {
     /// Do not call [`Swarm::connections`] on it. A swarm has exactly one connection receiver
     /// and this peer already owns it, so a second stream would steal its events.
     pub fn swarm(&self) -> Option<&Swarm> {
-        self.discovery.as_ref().map(|d| &d.swarm)
+        self.discovery.as_ref().map(Discovery::swarm)
     }
 
     /// Leave the topic and tear down this peer's swarm tasks and connections. Idempotent, and
@@ -236,10 +278,10 @@ impl Peer {
         let discovery = start_discovery(store, swarm, topic, JoinOpts::Both);
 
         match opts.timeout {
-            Some(t) => tokio::time::timeout(t, discovery.swarm.flush())
+            Some(t) => tokio::time::timeout(t, discovery.swarm().flush())
                 .await
                 .map_err(|_| PeerError::AnnounceTimeout(t))??,
-            None => discovery.swarm.flush().await?,
+            None => discovery.swarm().flush().await?,
         }
 
         peer.discovery = Some(discovery);

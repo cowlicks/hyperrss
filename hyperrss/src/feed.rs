@@ -190,14 +190,14 @@ impl Feed {
     /// Stream the feed from its newest item to its oldest.
     pub async fn newest_first<'a>(
         &self,
-    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + 'a, FeedError> {
+    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + Send + 'a, FeedError> {
         self.items_in_order(true).await
     }
 
     /// Stream the feed from its oldest item to its newest.
     pub async fn oldest_first<'a>(
         &self,
-    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + 'a, FeedError> {
+    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + Send + 'a, FeedError> {
         self.items_in_order(false).await
     }
 
@@ -205,7 +205,7 @@ impl Feed {
     async fn items_in_order<'a>(
         &self,
         newest_first: bool,
-    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + 'a, FeedError> {
+    ) -> Result<impl Stream<Item = Result<FeedItem, FeedError>> + Send + 'a, FeedError> {
         let conf = TraverseConfigBuilder::default()
             .reversed(newest_first)
             .build()?;
