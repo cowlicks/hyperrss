@@ -2,10 +2,13 @@
 
 A Cargo workspace. Each crate is a directory at the top level:
 
-- `hyperrss/`: the library. A feed is 4 Hypercores (`keys`, `feed`, `blobKeys`, `blobs`) in one
+- `hyperrss/`: the library. A feed is 4 Hypercores (`keys`, `feed`, `blob_keys`, `blobs`) in one
   `Corestore`, with `Peer` to read, write and replicate it, and DHT discovery through `hyperswarm`.
 - `import/` (`hyperrss-import`): mirrors an RSS or Atom feed into a hyperrss feed, downloading
   enclosures (podcast audio, video) into the feed's blobs, and re-polls for new entries.
+
+How a feed is laid out on its Hypercores, at the level another implementation needs, is in
+[`SCHEMA.md`](./SCHEMA.md).
 
 The root `Cargo.toml` holds the `[patch.crates-io]` entries pointing at local checkouts of
 unreleased crates. Patches only take effect in the workspace root, so every crate shares them.
