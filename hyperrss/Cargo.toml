@@ -22,7 +22,7 @@ default-features = false
 [dependencies.hypercore]
 version = "0.17.0-alpha.1"
 default-features = false
-features = ["sparse", "replication"]
+features = ["sparse"]
 
 [dependencies.corestore]
 path = "../../store"
