@@ -163,6 +163,14 @@ impl TryFrom<RawPeerKeys> for PeerKeys {
     }
 }
 
+/// Downloads of all 4 of a [`Peer`]'s cores, from [`Peer::download_everything`]. Dropping it
+/// stops them.
+#[must_use = "dropping a PeerDownload stops the download"]
+#[derive(Debug)]
+pub struct PeerDownload {
+    _downloads: [hypercore::replication::Download; 4],
+}
+
 /// A peer for a single hyper-rss feed and its keyed blobs. Acts as a writer when it holds the
 /// feed core's secret key, and a reader otherwise. See the [module docs](self) for why this
 /// replaces JS's separate `Writer`/`Reader` types.
@@ -353,6 +361,24 @@ impl Peer {
         Ok(keys_grew || feed_grew || keyed_blobs_grew)
     }
 
+    /// Download every block of all 4 cores, media included, and keep downloading what the
+    /// writer appends, for as long as the returned [`PeerDownload`] lives. This is what makes a
+    /// reader a seeder: other readers can then fetch the whole feed from it, even with the
+    /// writer offline. Without it a reader holds, and so serves, only the blocks it has read.
+    ///
+    /// Replication must be running, as for [`Peer::update`].
+    pub fn download_everything(&self) -> PeerDownload {
+        let [blob_keys, blobs] = self.keyed_blobs.download_everything();
+        PeerDownload {
+            _downloads: [
+                self.keys_core.download(0..),
+                self.feed.download_everything(),
+                blob_keys,
+                blobs,
+            ],
+        }
+    }
+
     /// The peer's feed.
     pub fn feed(&self) -> &Feed {
         &self.feed
@@ -442,7 +468,7 @@ pub(crate) mod test {
     use uint24le_framing::Uint24LELengthPrefixedFraming;
 
     use crate::{
-        Kind, Metadata,
+        FeedItem, Kind, Metadata,
         feed::test::{item_titled, items_newest_first},
     };
 
@@ -515,6 +541,90 @@ pub(crate) mod test {
             timeout: Some(REPLICATION_BUDGET),
             ..Default::default()
         }
+    }
+
+    /// A writer with two items and a multi-block blob, a reader of it (`seeder`), and a reader
+    /// connected only to `seeder` (`listener`), which never talks to the writer. Whatever the
+    /// listener reads, it got from the seeder. `seed` decides whether the seeder downloads
+    /// everything.
+    async fn writer_seeder_and_listener(
+        seed: bool,
+    ) -> Result<(Peer, Peer, Option<PeerDownload>, Peer), Box<dyn std::error::Error>> {
+        let writer = unconnected_writer().await?;
+        writer.feed().append(&item_titled("first")).await?;
+        writer.feed().append(&item_titled("second")).await?;
+        // Four 64 KiB blocks.
+        writer
+            .keyed_blobs()
+            .put(b"episode.mp3", &[7u8; 200_000])
+            .await?;
+
+        let seeder = connect_a_reader(&writer).await?;
+        let seeding = seed.then(|| seeder.download_everything());
+        let (seeder_side, listener_side) = create_connected_streams();
+        seeder.add_stream(seeder_side).await?;
+        let listener = Peer::reader(
+            &Corestore::new_mem().await,
+            writer.keys_core_public_key(),
+            listener_side,
+        )
+        .await?;
+        Ok((writer, seeder, seeding, listener))
+    }
+
+    /// Read the listener's whole feed and its blob, waiting for whatever blocks are missing.
+    async fn read_everything(
+        writer: &Peer,
+        listener: &Peer,
+    ) -> Result<(Vec<FeedItem>, Option<Vec<u8>>), Box<dyn std::error::Error>> {
+        // The seeder may not have learnt the writer's lengths yet, so `update` can answer
+        // "nothing newer" at first. Listing the blob keys reads blocks, so it waits for them.
+        wait_until("the listener to learn the writer's lengths", async || {
+            listener.update(update_options_with_timeout()).await?;
+            Ok(listener.feed().version() == writer.feed().version()
+                && !listener.keyed_blobs().get_keys().await?.is_empty())
+        })
+        .await?;
+        let items = items_newest_first(listener.feed()).await?;
+        let blob = listener.keyed_blobs().get(b"episode.mp3").await?;
+        Ok((items, blob))
+    }
+
+    /// A reader that downloads everything is a seeder: a reader connected only to it gets the
+    /// whole feed, media included.
+    #[tokio::test]
+    async fn a_reader_that_downloads_everything_seeds_the_whole_feed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (writer, _seeder, _seeding, listener) = writer_seeder_and_listener(true).await?;
+        let (items, blob) =
+            tokio::time::timeout(REPLICATION_BUDGET, read_everything(&writer, &listener))
+                .await
+                .expect("timed out reading the feed from the seeder")?;
+        let titles: Vec<_> = items
+            .iter()
+            .map(|item| item.metadata.data["title"].clone())
+            .collect();
+        assert_eq!(titles, [json!("second"), json!("first")]);
+        assert_eq!(blob, Some(vec![7u8; 200_000]));
+        Ok(())
+    }
+
+    /// The negative control: without `download_everything` the reader holds only what it read
+    /// (the `keys` entry), so it cannot serve the feed.
+    #[tokio::test]
+    async fn a_reader_that_downloads_nothing_cannot_seed_the_feed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (writer, _seeder, _seeding, listener) = writer_seeder_and_listener(false).await?;
+        let read = tokio::time::timeout(
+            Duration::from_millis(500),
+            read_everything(&writer, &listener),
+        )
+        .await;
+        assert!(
+            read.is_err(),
+            "the listener read the feed from a reader that never downloaded it"
+        );
+        Ok(())
     }
 
     #[tokio::test]

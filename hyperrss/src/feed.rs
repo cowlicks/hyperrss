@@ -19,7 +19,10 @@ use hyperbee::{
     prefixed::{Prefixed, PrefixedConfig},
     traverse::{TraverseConfigBuilder, TraverseConfigBuilderError},
 };
-use hypercore::{HypercoreError, replication::UpdateOptions};
+use hypercore::{
+    HypercoreError,
+    replication::{Download, UpdateOptions},
+};
 use thiserror::Error;
 
 use crate::{FeedItem, ItemKey, Metadata};
@@ -112,6 +115,13 @@ impl Feed {
     /// [`Peer::update`](crate::Peer::update) for what this does and does not guarantee.
     pub async fn update(&self, options: UpdateOptions) -> Result<bool, HypercoreError> {
         self.bee.core().update(options).await
+    }
+
+    /// Download every block of the underlying Hypercore, including ones appended later, for as
+    /// long as the returned [`Download`] lives. See
+    /// [`Peer::download_everything`](crate::Peer::download_everything).
+    pub fn download_everything(&self) -> Download {
+        self.bee.core().download(0..)
     }
 
     fn key_sub(&self) -> Prefixed {

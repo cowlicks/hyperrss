@@ -9,7 +9,10 @@ use hyperbee::{Hyperbee, HyperbeeError, traverse::TraverseConfig};
 use hyperblobs::{
     GetOptions, Hyperblobs, HyperblobsBuilder, HyperblobsBuilderError, PutBlob, PutOptions,
 };
-use hypercore::{Hypercore, HypercoreError, replication::UpdateOptions};
+use hypercore::{
+    Hypercore, HypercoreError,
+    replication::{Download, UpdateOptions},
+};
 use thiserror::Error;
 
 /// Errors produced by [`KeyedBlobs`].
@@ -61,6 +64,16 @@ impl KeyedBlobs {
             self.blobs.core().update(options),
         )?;
         Ok(blob_keys_grew || blobs_grew)
+    }
+
+    /// Download every block of the `blob_keys` and `blobs` Hypercores, including ones appended
+    /// later, for as long as the returned [`Download`]s live. See
+    /// [`Peer::download_everything`](crate::Peer::download_everything).
+    pub fn download_everything(&self) -> [Download; 2] {
+        [
+            self.keys.core().download(0..),
+            self.blobs.core().download(0..),
+        ]
     }
 
     fn decode_id(key: &[u8], value: Option<Vec<u8>>) -> Result<PutBlob, KeyedBlobsError> {

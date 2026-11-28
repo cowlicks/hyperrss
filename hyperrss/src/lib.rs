@@ -21,7 +21,8 @@ pub use feed::{Feed, FeedError};
 pub use item::{FeedItem, ItemKey, Kind, Metadata};
 pub use keyed_blobs::{KeyedBlobs, KeyedBlobsError};
 pub use peer::{
-    Peer, PeerError, PeerKeys, decode_public_key, encode_public_key, topic_for_keys_core,
+    Peer, PeerDownload, PeerError, PeerKeys, decode_public_key, encode_public_key,
+    topic_for_keys_core,
 };
 pub use swarm::{DiscoveryOptions, SwarmReplication};
 // Re-exported so downstream crates can build and configure a swarm without depending on
