@@ -15,7 +15,8 @@
 # Everything runs on a local bootstrap node; logs and stores go in <out-dir>. Needs network
 # access for the source feed.
 set -u
-OUT=$1
+OUT=${1:?usage: $0 <out-dir> (the source feed goes in FEED_URL)}
+case $OUT in *://*) echo "$0: '$OUT' looks like a URL; the first argument is the output directory, set FEED_URL=<url> for the feed" >&2; exit 2;; esac
 PROFILE=${2:-debug}
 HRSS=$(cd "$(dirname "$0")/.." && pwd)
 FEED_URL=${FEED_URL:-https://feed.skeptoid.com/}
