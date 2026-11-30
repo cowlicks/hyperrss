@@ -399,7 +399,7 @@ impl<'peer> RssImporter<'peer> {
         };
         let metadata = RssItemMetadata {
             title: entry.title.as_ref().map(|text| text.content.clone()),
-            published: entry.published.map(|published| published.to_rfc3339()),
+            published: entry.published.as_ref().map(rfc3339_utc),
         };
         let data = RssItemData {
             source_id,
@@ -564,7 +564,7 @@ fn source_id(entry: &Entry) -> Option<String> {
         .content
         .as_ref()
         .and_then(|content| content.body.as_deref());
-    let published = entry.published.map(|published| published.to_rfc3339());
+    let published = entry.published.as_ref().map(rfc3339_utc);
     let enclosures: Vec<String> = enclosure_urls(entry).map(|(url, _)| url).collect();
     let parts = [
         summary.unwrap_or_default(),
@@ -588,12 +588,31 @@ fn hash_of(parts: &[&str]) -> String {
     data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
+/// `date` as RFC 3339 in UTC, exactly as chrono's `DateTime<Utc>::to_rfc3339` writes it
+/// (`2025-01-02T03:04:05+00:00`, fractional seconds only when present). That is what `feed-rs` 2
+/// gave and what stored items hold; it also goes into [`source_id`]'s hash for entries without an
+/// id, so another format would make those entries look new and import them again.
+fn rfc3339_utc(date: &jiff::ZonedDateTime) -> String {
+    let timestamp = date.timestamp();
+    // jiff gives a negative sub-second part for dates before 1970; chrono wants it in 0..1e9.
+    let (mut seconds, mut nanoseconds) = (timestamp.as_second(), timestamp.subsec_nanosecond());
+    if nanoseconds < 0 {
+        seconds -= 1;
+        nanoseconds += 1_000_000_000;
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanoseconds as u32)
+        .expect("jiff's range of years, -9999 to 9999, is within chrono's")
+        .to_rfc3339()
+}
+
 /// `source`'s entries, newest first: by published date when every entry has one, otherwise as the
 /// source lists them.
 fn entries_newest_first(source: &SourceFeed) -> Vec<&Entry> {
     let mut entries: Vec<&Entry> = source.entries.iter().collect();
     if entries.iter().all(|entry| entry.published.is_some()) {
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.published));
+        entries.sort_by_key(|entry| {
+            std::cmp::Reverse(entry.published.as_ref().map(jiff::ZonedDateTime::timestamp))
+        });
     }
     entries
 }
@@ -666,6 +685,32 @@ mod test {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(ids, ["new", "old"]);
+    }
+
+    /// Stored dates, and the hash in [`source_id`] for entries without an id, depend on this
+    /// exact format, which is what `feed-rs` 2 and chrono gave.
+    #[test]
+    fn published_dates_are_written_as_before_the_feed_rs_3_upgrade() {
+        let feed = parse(
+            r#"<rss version="2.0"><channel><title>T</title>
+            <item><guid>a</guid><pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item>
+            <item><guid>b</guid><pubDate>Wed, 01 Jan 2025 05:30:00 +0530</pubDate></item>
+            </channel></rss>"#,
+        );
+        let published: Vec<String> = feed
+            .entries
+            .iter()
+            .map(|entry| rfc3339_utc(entry.published.as_ref().unwrap()))
+            .collect();
+        assert_eq!(
+            published,
+            ["2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00"]
+        );
+
+        let fractional: jiff::ZonedDateTime = "2025-01-01T00:00:00.25Z[UTC]".parse().unwrap();
+        assert_eq!(rfc3339_utc(&fractional), "2025-01-01T00:00:00.250+00:00");
+        let before_1970: jiff::ZonedDateTime = "1969-12-31T23:59:59.5Z[UTC]".parse().unwrap();
+        assert_eq!(rfc3339_utc(&before_1970), "1969-12-31T23:59:59.500+00:00");
     }
 
     /// Seen on a real podcast feed (Skeptoid): without this, every episode is downloaded twice.

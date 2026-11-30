@@ -169,8 +169,12 @@ fn feed_view(feed: Feed, feed_url: &str) -> FeedView {
     }
 }
 
-fn entry_date(entry: &Entry) -> Option<chrono::DateTime<chrono::Utc>> {
-    entry.published.or(entry.updated)
+fn entry_date(entry: &Entry) -> Option<jiff::Timestamp> {
+    entry
+        .published
+        .as_ref()
+        .or(entry.updated.as_ref())
+        .map(jiff::ZonedDateTime::timestamp)
 }
 
 /// How to read a feed's texts. `feed-rs` labels every RSS text `text/plain`, but RSS descriptions
@@ -215,7 +219,7 @@ fn item_view(entry: &Entry, text_format: TextFormat) -> ItemView {
         id: entry.id.clone(),
         title: entry.title.as_ref().map(|text| text.content.clone()),
         link: web_page_link(&entry.links),
-        published: entry_date(entry).map(|date| date.to_rfc3339()),
+        published: entry_date(entry).map(|date| date.to_string()),
         duration_seconds,
         duration_text: duration_seconds.map(format_duration),
         image_url: entry
@@ -374,10 +378,7 @@ mod test {
             episode.image_url.as_deref(),
             Some("https://example.com/ep1.jpg")
         );
-        assert_eq!(
-            episode.published.as_deref(),
-            Some("2025-01-06T00:00:00+00:00")
-        );
+        assert_eq!(episode.published.as_deref(), Some("2025-01-06T00:00:00Z"));
         assert_eq!(
             episode.enclosures,
             [EnclosureView {
@@ -477,19 +478,19 @@ mod test {
         assert_eq!(episode.enclosures[0].display_as, EnclosureDisplay::Audio);
     }
 
-    /// Apple allows `MM:SS` and `M:SS`, and real feeds use them (Skeptoid: `16:11`), but
-    /// `feed-rs` 2.4's `parse_npt` only knows `H:MM:SS` and plain seconds, and reads `16:11` as 16
-    /// seconds. The reader shows what `feed-rs` gives; `hyperrss-import` stores the same wrong
-    /// value. This fails once `feed-rs` is fixed, as a reminder to drop this test.
+    /// Apple allows `MM:SS` and `M:SS`, and real feeds use them (Skeptoid: `16:11`). `feed-rs`
+    /// 3.1 read `16:11` as 16 seconds, and dropped an episode's iTunes duration and image unless it
+    /// also had an iTunes title or summary, as this one does not. Both are fixed in the patched
+    /// `feed-rs` (workspace `Cargo.toml`).
     #[test]
-    fn feed_rs_misreads_minutes_and_seconds_durations() {
+    fn a_minutes_and_seconds_duration_without_an_itunes_title_is_read() {
         let feed = parse(
             r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
             <channel><title>T</title><item><guid>a</guid>
             <enclosure url="https://example.com/a.mp3" length="1" type="audio/mpeg"/>
             <itunes:duration>16:11</itunes:duration></item></channel></rss>"#,
         );
-        assert_eq!(feed.items[0].duration_seconds, Some(16), "should be 971");
+        assert_eq!(feed.items[0].duration_seconds, Some(16 * 60 + 11));
     }
 
     #[test]

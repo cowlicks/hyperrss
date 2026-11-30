@@ -529,11 +529,17 @@ async fn podcast_artwork_and_episode_images_and_durations_are_stored() -> TestRe
     server.add_file("artwork.png", b"podcast artwork");
     server.add_file("episode.png", b"episode artwork");
     server.set_feed_image(Some("artwork.png"));
-    server.set_entries(&[FixtureEntry {
-        image: Some("episode.png"),
-        duration: Some("1:02:03"),
-        ..entry("one", 1, None)
-    }]);
+    server.set_entries(&[
+        FixtureEntry {
+            image: Some("episode.png"),
+            duration: Some("1:02:03"),
+            ..entry("one", 1, None)
+        },
+        FixtureEntry {
+            duration: Some("16:11"),
+            ..entry("two", 2, None)
+        },
+    ]);
     let peer = writer_peer().await;
     let mut importer =
         RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
@@ -555,6 +561,8 @@ async fn podcast_artwork_and_episode_images_and_durations_are_stored() -> TestRe
     let items = imported_items(&peer).await;
     let (_, one) = &items[0];
     assert_eq!(one.duration_seconds, Some(3723));
+    // MM:SS, as Skeptoid writes it, without an iTunes title: both needed the patched feed-rs.
+    assert_eq!(items[1].1.duration_seconds, Some(16 * 60 + 11));
     let image = one.image.as_ref().expect("the episode image was stored");
     assert_eq!(image.content_type.as_deref(), Some("image/png"));
     let stored = peer.keyed_blobs().get(image.blob_key.as_bytes()).await?;

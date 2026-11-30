@@ -7,8 +7,11 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 hyperrss = { path = "../hyperrss" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 data-encoding = "2.6.0"
-feed-rs = "2"
+feed-rs = "3.1"
+# The version feed-rs 3.1 uses, for its dates.
+jiff = "1"
 futures-lite = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

@@ -82,7 +82,7 @@ async fn the_feed_is_served_as_json_and_refetched_on_every_request() -> TestResu
     assert_eq!(item["title"], "first");
     assert_eq!(item["duration_seconds"], 100);
     assert_eq!(item["duration_text"], "1:40");
-    assert_eq!(item["published"], "2025-01-01T00:00:00+00:00");
+    assert_eq!(item["published"], "2025-01-01T00:00:00Z");
     assert_eq!(item["enclosures"][0]["display_as"], "audio");
     assert_eq!(item["enclosures"][0]["byte_length"], 10);
 
