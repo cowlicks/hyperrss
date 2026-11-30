@@ -9,6 +9,8 @@ A Cargo workspace. Each crate is a directory at the top level:
 - `aggregator/` (`hyperrss-aggregator`): follows hyperrss feeds and serves each as plain RSS on a
   local HTTP port, streaming enclosures from the peer-to-peer network with HTTP Range support, so
   existing podcast and feed apps can subscribe to them.
+- `reader/` (`hyperrss-reader`): a minimal RSS reader for testing. Shows one feed, fetched over
+  HTTP like any RSS client, in the browser. Works on any feed, including the aggregator's.
 
 How a feed is laid out on its Hypercores, at the level another implementation needs, is in
 [`SCHEMA.md`](./SCHEMA.md).
@@ -65,6 +67,21 @@ Set `RUST_LOG=hyperrss=debug,hyperswarm=debug` to watch discovery happen.
 
 Two peers that are both behind NAT will not connect yet: holepunching is unimplemented in
 `hyperdht`. Same-machine, same-LAN, and one-public-peer all work.
+
+To see what a feed app gets, open any feed URL, original or the aggregator's, in the reader:
+
+```sh
+cargo run -p hyperrss-reader -- https://feed.skeptoid.com/
+cargo run -p hyperrss-reader -- http://127.0.0.1:8080/feeds/<feed-id>/rss.xml
+```
+
+It serves a page on a free local port (`--listen` to choose) and opens it in the browser
+(`--no-open` to only print the URL). The page shows the feed's artwork, description and items with
+their dates, durations, episode images, players for audio and video, and their HTML; reloading it
+fetches the feed again. Item HTML is shown in a sandboxed frame where scripts cannot run.
+
+The reader is split so it can move into a native (Tauri) app later: Rust parses the feed into
+plain structs served as JSON at `/api/feed`, and a static page in `reader/static/` renders them.
 
 ## formatting
 
