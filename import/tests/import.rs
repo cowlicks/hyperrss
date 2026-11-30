@@ -32,6 +32,10 @@ struct FixtureEntry {
     day: u32,
     /// File name of an enclosure served under `/files/`.
     enclosure: Option<&'static str>,
+    /// File name of an `<itunes:image>` served under `/files/`.
+    image: Option<&'static str>,
+    /// Text of an `<itunes:duration>`.
+    duration: Option<&'static str>,
 }
 
 fn entry(guid: &'static str, day: u32, enclosure: Option<&'static str>) -> FixtureEntry {
@@ -40,6 +44,8 @@ fn entry(guid: &'static str, day: u32, enclosure: Option<&'static str>) -> Fixtu
         title: guid,
         day,
         enclosure,
+        image: None,
+        duration: None,
     }
 }
 
@@ -49,6 +55,10 @@ struct ServerState {
     files: HashMap<String, Vec<u8>>,
     /// Files answered with a 500 instead of their bytes.
     failing_files: HashSet<String>,
+    /// How many times each file was requested.
+    file_requests: HashMap<String, usize>,
+    /// File name of the channel's `<itunes:image>`, served under `/files/`.
+    feed_image: Option<&'static str>,
 }
 
 /// A local HTTP server serving `/feed.xml` (RSS 2.0, newest entry first) and `/files/{name}`.
@@ -83,6 +93,15 @@ impl FixtureServer {
         state.files.insert(name.to_string(), bytes.to_vec());
     }
 
+    fn set_feed_image(&self, name: Option<&'static str>) {
+        self.state.lock().unwrap().feed_image = name;
+    }
+
+    fn file_requests(&self, name: &str) -> usize {
+        let state = self.state.lock().unwrap();
+        state.file_requests.get(name).copied().unwrap_or(0)
+    }
+
     fn set_failing(&self, name: &str, failing: bool) {
         let mut state = self.state.lock().unwrap();
         if failing {
@@ -111,17 +130,31 @@ async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoRespo
                     )
                 })
                 .unwrap_or_default();
+            let image = entry
+                .image
+                .map(|name| format!(r#"<itunes:image href="{base_url}/files/{name}"/>"#))
+                .unwrap_or_default();
+            let duration = entry
+                .duration
+                .map(|duration| format!("<itunes:duration>{duration}</itunes:duration>"))
+                .unwrap_or_default();
             format!(
                 "<item><guid>{}</guid><title>{}</title><link>{base_url}/{}</link>\
                  <description>about {}</description>\
-                 <pubDate>{:02} Jan 2025 00:00:00 GMT</pubDate>{enclosure}</item>",
+                 <pubDate>{:02} Jan 2025 00:00:00 GMT</pubDate>{enclosure}{image}{duration}</item>",
                 entry.guid, entry.title, entry.guid, entry.title, entry.day
             )
         })
         .collect();
+    let feed_image = state
+        .feed_image
+        .map(|name| format!(r#"<itunes:image href="{base_url}/files/{name}"/>"#))
+        .unwrap_or_default();
     let xml = format!(
-        r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Fixture podcast</title>
-        <link>{base_url}</link><description>For tests</description>{items}</channel></rss>"#
+        r#"<?xml version="1.0"?><rss version="2.0"
+        xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+        <title>Fixture podcast</title><link>{base_url}</link><description>For tests</description>
+        {feed_image}{items}</channel></rss>"#
     );
     ([("content-type", "application/rss+xml")], xml)
 }
@@ -130,13 +163,20 @@ async fn serve_file(
     State((state, _)): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    let state = state.lock().unwrap();
+    let mut state = state.lock().unwrap();
+    *state.file_requests.entry(name.clone()).or_default() += 1;
+    let content_type = if name.ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    };
+    let headers = [("content-type", content_type)];
     if state.failing_files.contains(&name) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+        return (StatusCode::INTERNAL_SERVER_ERROR, headers, Vec::new());
     }
     match state.files.get(&name) {
-        Some(bytes) => (StatusCode::OK, bytes.clone()),
-        None => (StatusCode::NOT_FOUND, Vec::new()),
+        Some(bytes) => (StatusCode::OK, headers, bytes.clone()),
+        None => (StatusCode::NOT_FOUND, headers, Vec::new()),
     }
 }
 
@@ -470,5 +510,113 @@ async fn a_feed_with_no_metadata_becomes_an_rss_feed() -> TestResult {
         metadata.kind,
         Kind::new(RSS_FEED_KIND, RSS_FEED_KIND_VERSION)
     );
+    Ok(())
+}
+
+async fn feed_metadata(peer: &Peer) -> RssFeedMetadata {
+    let metadata = peer
+        .feed()
+        .metadata()
+        .await
+        .unwrap()
+        .expect("metadata was set");
+    serde_json::from_value(metadata.data).unwrap()
+}
+
+#[tokio::test]
+async fn podcast_artwork_and_episode_images_and_durations_are_stored() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("artwork.png", b"podcast artwork");
+    server.add_file("episode.png", b"episode artwork");
+    server.set_feed_image(Some("artwork.png"));
+    server.set_entries(&[FixtureEntry {
+        image: Some("episode.png"),
+        duration: Some("1:02:03"),
+        ..entry("one", 1, None)
+    }]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    importer.import_once().await?;
+
+    let artwork = feed_metadata(&peer)
+        .await
+        .image
+        .expect("the artwork was stored");
+    assert_eq!(artwork.content_type.as_deref(), Some("image/png"));
+    assert_eq!(
+        artwork.original_url,
+        format!("{}/files/artwork.png", server.base_url)
+    );
+    let stored = peer.keyed_blobs().get(artwork.blob_key.as_bytes()).await?;
+    assert_eq!(stored.as_deref(), Some(&b"podcast artwork"[..]));
+
+    let items = imported_items(&peer).await;
+    let (_, one) = &items[0];
+    assert_eq!(one.duration_seconds, Some(3723));
+    let image = one.image.as_ref().expect("the episode image was stored");
+    assert_eq!(image.content_type.as_deref(), Some("image/png"));
+    let stored = peer.keyed_blobs().get(image.blob_key.as_bytes()).await?;
+    assert_eq!(stored.as_deref(), Some(&b"episode artwork"[..]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_artwork_is_downloaded_again_only_when_its_url_changes() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("artwork.png", b"podcast artwork");
+    server.add_file("new-artwork.png", b"new podcast artwork");
+    server.set_feed_image(Some("artwork.png"));
+    server.set_entries(&[entry("one", 1, None)]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    importer.import_once().await?;
+    let report = importer.import_once().await?;
+    assert!(!report.metadata_updated);
+    assert_eq!(server.file_requests("artwork.png"), 1);
+
+    server.set_feed_image(Some("new-artwork.png"));
+    let report = importer.import_once().await?;
+    assert!(report.metadata_updated);
+    let artwork = feed_metadata(&peer)
+        .await
+        .image
+        .expect("the artwork was stored");
+    let stored = peer.keyed_blobs().get(artwork.blob_key.as_bytes()).await?;
+    assert_eq!(stored.as_deref(), Some(&b"new podcast artwork"[..]));
+    Ok(())
+}
+
+/// Unlike a failed enclosure, which stops the pass (see
+/// `a_failed_enclosure_download_stops_the_pass_and_is_retried`).
+#[tokio::test]
+async fn a_failed_image_download_leaves_the_image_out() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("artwork.png", b"podcast artwork");
+    server.add_file("episode.png", b"episode artwork");
+    server.set_failing("artwork.png", true);
+    server.set_failing("episode.png", true);
+    server.set_feed_image(Some("artwork.png"));
+    server.set_entries(&[FixtureEntry {
+        image: Some("episode.png"),
+        ..entry("one", 1, None)
+    }]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.appended.len(), 1);
+    assert_eq!(feed_metadata(&peer).await.image, None);
+    assert_eq!(imported_items(&peer).await[0].1.image, None);
+
+    // The feed's artwork is tried again on the next poll; the entry is already imported.
+    server.set_failing("artwork.png", false);
+    importer.import_once().await?;
+    assert!(feed_metadata(&peer).await.image.is_some());
     Ok(())
 }

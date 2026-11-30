@@ -9,6 +9,8 @@
 //! - `GET /`: the followed feeds and their RSS URLs, as plain text.
 //! - `GET /feeds/{feed_id}/rss.xml`: a feed as RSS 2.0.
 //! - `GET /feeds/{feed_id}/items/{item_key}/enclosures/{index}`: an enclosure's bytes.
+//! - `GET /feeds/{feed_id}/image`: the feed's image (podcast artwork).
+//! - `GET /feeds/{feed_id}/items/{item_key}/image`: an item's own image.
 //!
 //! This is the Rust counterpart of JS hyper-rss's aggregator, with standard RSS as its interface
 //! instead of JS's JSON-RPC and web UI. Only clients that fetch feeds on the same machine or

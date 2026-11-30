@@ -62,6 +62,12 @@ run_aggregator() { # name binary port
   fi
   c1=$(cpu_ticks "$pid")
   echo "$name: rss $rss | full $full | cpu during download $(( (c1-c0)*100/TCK ))/100 s"
+  local image_url
+  for image_url in $(grep -o 'itunes:image href="[^"]*"' "$OUT/$name.rss.xml" 2>/dev/null \
+      | cut -d'"' -f2 | sort -u); do
+    echo "   image ${image_url#http://127.0.0.1:$port/feeds/$FEED/}: $(curl -s --max-time 70 \
+      -o /dev/null -w "%{http_code} %{size_download}B %{content_type}" "$image_url")"
+  done
   printf '   drops so far: import=%s ' "$(drops "$OUT/import.log")"
   for f in "$OUT"/agg*.log; do printf '%s=%s ' "$(basename "$f" .log)" "$(drops "$f")"; done
   echo

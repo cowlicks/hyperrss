@@ -29,8 +29,11 @@
 //! The importer keeps no state of its own: each item records the source entry's id, and
 //! [`RssImporter::open`] rebuilds the set of imported ids from the feed.
 //!
-//! Not yet handled: images inside an entry's HTML, the feed's own image, and changes to entries
-//! already imported.
+//! The feed's image (podcast artwork) and each entry's own image (`<itunes:image>`) are stored as
+//! blobs too. A failed image download is logged and leaves the image out, where a failed enclosure
+//! download stops the pass.
+//!
+//! Not yet handled: images inside an entry's HTML, and changes to entries already imported.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -153,6 +156,10 @@ pub struct RssFeedMetadata {
     pub link: Option<String>,
     /// The URL the source feed was imported from.
     pub source_url: String,
+    /// The source feed's image (podcast artwork). `None` if it has none, or it could not be
+    /// downloaded.
+    #[serde(default)]
+    pub image: Option<StoredFile>,
 }
 
 /// The [`Metadata::data`] of an item, for kind [`RSS_ITEM_KIND`].
@@ -177,16 +184,26 @@ pub struct RssItemData {
     /// The entry's full content, usually HTML.
     pub content: Option<String>,
     /// The entry's enclosures, stored in the peer's [`KeyedBlobs`](hyperrss::KeyedBlobs).
-    pub enclosures: Vec<StoredEnclosure>,
+    pub enclosures: Vec<StoredFile>,
+    /// The entry's own image (a podcast episode's `<itunes:image>`). `None` if it has none, or it
+    /// could not be downloaded.
+    #[serde(default)]
+    pub image: Option<StoredFile>,
+    /// How long the entry's media plays, in whole seconds (a podcast episode's
+    /// `<itunes:duration>`).
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
 }
 
-/// An enclosure (podcast audio, video) stored in [`KeyedBlobs`](hyperrss::KeyedBlobs).
+/// A file (an enclosure such as podcast audio, or an image) stored in
+/// [`KeyedBlobs`](hyperrss::KeyedBlobs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredEnclosure {
+pub struct StoredFile {
     /// The key it is stored under: the lowercase hex SHA-256 of its bytes. Look it up with
     /// [`KeyedBlobs::get_id`](hyperrss::KeyedBlobs::get_id).
     pub blob_key: String,
-    /// Its MIME type, as the source feed declared it.
+    /// Its MIME type: for an enclosure as the source feed declared it, for an image as the server
+    /// that sent it declared it.
     pub content_type: Option<String>,
     /// Its size in bytes, as downloaded.
     pub byte_length: u64,
@@ -281,6 +298,14 @@ impl<'peer> RssImporter<'peer> {
     }
 
     async fn download(&self, url: &str) -> Result<Vec<u8>, ImportError> {
+        Ok(self.download_with_content_type(url).await?.0)
+    }
+
+    /// The body at `url`, and the `Content-Type` the server sent with it.
+    async fn download_with_content_type(
+        &self,
+        url: &str,
+    ) -> Result<(Vec<u8>, Option<String>), ImportError> {
         let to_error = |source| ImportError::Download {
             url: url.to_string(),
             source,
@@ -292,23 +317,44 @@ impl<'peer> RssImporter<'peer> {
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(to_error)?;
-        Ok(response.bytes().await.map_err(to_error)?.to_vec())
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|content_type| content_type.to_str().ok())
+            .map(ToString::to_string);
+        let bytes = response.bytes().await.map_err(to_error)?.to_vec();
+        Ok((bytes, content_type))
     }
 
     /// Set the feed's metadata from `source`, unless it is already that. Returns whether it
-    /// changed.
+    /// changed. The feed's image is downloaded only when its URL changed.
     async fn update_metadata(&self, source: &SourceFeed) -> Result<bool, ImportError> {
+        let current_metadata = self.peer.feed().metadata().await?;
+        let current_image = current_metadata
+            .as_ref()
+            .and_then(|metadata| {
+                serde_json::from_value::<RssFeedMetadata>(metadata.data.clone()).ok()
+            })
+            .and_then(|data| data.image);
+        let image = match source.logo.as_ref().map(|logo| logo.uri.as_str()) {
+            None => None,
+            Some(url) => match current_image {
+                Some(current) if current.original_url == url => Some(current),
+                _ => self.store_image(url).await?,
+            },
+        };
         let data = RssFeedMetadata {
             title: source.title.as_ref().map(|text| text.content.clone()),
             description: source.description.as_ref().map(|text| text.content.clone()),
             link: source.links.first().map(|link| link.href.clone()),
             source_url: self.source_url.clone(),
+            image,
         };
         let metadata = Metadata::new(
             Kind::new(RSS_FEED_KIND, RSS_FEED_KIND_VERSION),
             serde_json::to_value(&data)?,
         );
-        if self.peer.feed().metadata().await?.as_ref() == Some(&metadata) {
+        if current_metadata.as_ref() == Some(&metadata) {
             return Ok(false);
         }
         self.peer.feed().set_metadata(&metadata).await?;
@@ -347,6 +393,10 @@ impl<'peer> RssImporter<'peer> {
         for (url, content_type) in enclosure_urls(entry) {
             enclosures.push(self.store_enclosure(url, content_type).await?);
         }
+        let image = match entry_image_url(entry) {
+            Some(url) => self.store_image(url).await?,
+            None => None,
+        };
         let metadata = RssItemMetadata {
             title: entry.title.as_ref().map(|text| text.content.clone()),
             published: entry.published.map(|published| published.to_rfc3339()),
@@ -360,6 +410,12 @@ impl<'peer> RssImporter<'peer> {
                 .as_ref()
                 .and_then(|content| content.body.clone()),
             enclosures,
+            image,
+            duration_seconds: entry
+                .media
+                .iter()
+                .find_map(|media| media.duration)
+                .map(|duration| duration.as_secs()),
         };
         Ok(FeedItem::new(
             Metadata::new(
@@ -376,23 +432,60 @@ impl<'peer> RssImporter<'peer> {
         &self,
         url: String,
         content_type: Option<String>,
-    ) -> Result<StoredEnclosure, ImportError> {
+    ) -> Result<StoredFile, ImportError> {
         let bytes = self.download(&url).await?;
-        let blob_key = data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes));
+        self.store_file(url, content_type, &bytes).await
+    }
+
+    /// Download the image at `url` into the keyed blobs. A failed download is logged and gives
+    /// `None`, unlike an enclosure's: an image is decoration, and one on a dead host should not
+    /// hold back its entry forever.
+    async fn store_image(&self, url: &str) -> Result<Option<StoredFile>, ImportError> {
+        match self.download_with_content_type(url).await {
+            Ok((bytes, content_type)) => Ok(Some(
+                self.store_file(url.to_string(), content_type, &bytes)
+                    .await?,
+            )),
+            Err(e) => {
+                warn!(%url, error = %e, "could not download an image, leaving it out");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Store `bytes`, downloaded from `url`, under their SHA-256, unless they are already there.
+    async fn store_file(
+        &self,
+        url: String,
+        content_type: Option<String>,
+        bytes: &[u8],
+    ) -> Result<StoredFile, ImportError> {
+        let blob_key = data_encoding::HEXLOWER.encode(&Sha256::digest(bytes));
         let newly_stored = self
             .peer
             .keyed_blobs()
-            .maybe_put(blob_key.as_bytes(), &bytes)
+            .maybe_put(blob_key.as_bytes(), bytes)
             .await?
             .is_some();
-        debug!(%url, %blob_key, bytes = bytes.len(), newly_stored, "stored enclosure");
-        Ok(StoredEnclosure {
+        debug!(%url, %blob_key, bytes = bytes.len(), newly_stored, "stored file");
+        Ok(StoredFile {
             blob_key,
             content_type,
             byte_length: bytes.len() as u64,
             original_url: url,
         })
     }
+}
+
+/// The URL of `entry`'s own image: the first thumbnail of its media, which is where `feed-rs` puts
+/// `<itunes:image>` (and `<media:thumbnail>`).
+fn entry_image_url(entry: &Entry) -> Option<&str> {
+    entry
+        .media
+        .iter()
+        .flat_map(|media| &media.thumbnails)
+        .map(|thumbnail| thumbnail.image.uri.as_str())
+        .next()
 }
 
 /// Check that `peer`'s feed is one this importer may write to: one with no feed kind yet, or of

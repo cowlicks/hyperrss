@@ -257,6 +257,7 @@ A feed mirrored from an RSS or Atom feed by `hyperrss-import`.
 | `description` | string, optional | its description or subtitle |
 | `link` | string, optional | its website |
 | `source_url` | string | the URL it was imported from |
+| `image` | file object, optional | its image (podcast artwork), stored as a blob |
 
 ### Item kinds
 
@@ -281,18 +282,20 @@ An entry imported from an RSS or Atom feed by `hyperrss-import`.
 | `link` | string, optional | the entry's web page |
 | `summary` | string, optional | its summary or description, usually HTML |
 | `content` | string, optional | its full content, usually HTML |
-| `enclosures` | array of enclosure objects | its enclosures, in the order the source lists them |
+| `enclosures` | array of file objects | its enclosures, in the order the source lists them |
+| `image` | file object, optional | its own image (a podcast episode's `<itunes:image>`) |
+| `duration_seconds` | integer, optional | how long its media plays, in whole seconds (`<itunes:duration>`) |
 
-An enclosure object:
+A file object, for an enclosure or an image stored as a blob:
 
 | Field | Type | Meaning |
 |---|---|---|
 | `blob_key` | string | its key in `blob_keys`, as UTF-8 bytes |
-| `content_type` | string, optional | its MIME type, as the source declared it |
+| `content_type` | string, optional | its MIME type: for an enclosure as the source feed declared it, for an image as the server that sent it declared it |
 | `byte_length` | integer | its size in bytes, as downloaded |
 | `original_url` | string | where it was downloaded from |
 
-`hyperrss-import` uses the lowercase hex SHA-256 of an enclosure's bytes as its blob key, so the
+`hyperrss-import` uses the lowercase hex SHA-256 of a file's bytes as its blob key, so the
 same file in two entries is stored once. Readers must not rely on that: a blob key is just a key.
 
 `source_id` is the entry's RSS `guid` or Atom `id`. For an entry without one, it is the lowercase
@@ -315,6 +318,11 @@ on purpose on 2026-11-07, in favour of layers 4 and 5, which are not tied to RSS
 ## Changes
 
 Each entry names the layers it touches.
+
+- 2026-11-30 (layer 5): `hyperrss/rss-feed` gains an optional `image`, and `hyperrss/rss-item`
+  an optional `image` and `duration_seconds`. Both kinds stay at version 1: the fields are
+  optional, and readers ignore fields they do not know. Enclosure objects are now called file
+  objects, with the same fields.
 
 - 2026-11-27 (layers 3 to 5): JSON field names are snake_case, except blob ids, which stay as
   hyperblobs serializes them (camelCase). Layer 3: the `keys` entry's `blobKeys` becomes

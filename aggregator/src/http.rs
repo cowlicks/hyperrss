@@ -14,7 +14,7 @@ use futures_lite::StreamExt;
 use hyperrss::{FeedItem, GetOptions, ItemKey, Peer};
 use hyperrss_import::{
     RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
-    RssItemData, RssItemMetadata,
+    RssItemData, RssItemMetadata, StoredFile,
 };
 use tracing::warn;
 
@@ -36,6 +36,8 @@ pub fn router(aggregator: Arc<Aggregator>) -> Router {
             "/feeds/{feed_id}/items/{item_key}/enclosures/{index}",
             get(enclosure),
         )
+        .route("/feeds/{feed_id}/image", get(feed_image))
+        .route("/feeds/{feed_id}/items/{item_key}/image", get(item_image))
         .with_state(aggregator)
 }
 
@@ -130,6 +132,29 @@ async fn feed_rss(
 }
 
 async fn rss_document(peer: &Peer, feed_url: &str, item_limit: usize) -> Result<String, HttpError> {
+    let feed_metadata = rss_feed_metadata(peer).await?;
+    let mut items = Vec::new();
+    let mut stream = Box::pin(
+        peer.feed()
+            .newest_first()
+            .await
+            .map_err(|e| internal("could not read the feed", e))?,
+    );
+    while items.len() < item_limit {
+        let Some(item) = stream.next().await else {
+            break;
+        };
+        let item = item.map_err(|e| internal("could not read the feed", e))?;
+        // Other item kinds are left out: the schema leaves them to each client.
+        if let Some(render_item) = rss_item(item) {
+            items.push(render_item);
+        }
+    }
+    Ok(render_rss(feed_url, &feed_metadata, &items))
+}
+
+/// The feed's metadata, if it is a feed kind this version serves as RSS.
+async fn rss_feed_metadata(peer: &Peer) -> Result<RssFeedMetadata, HttpError> {
     let metadata = peer
         .feed()
         .metadata()
@@ -153,25 +178,7 @@ async fn rss_document(peer: &Peer, feed_url: &str, item_limit: usize) -> Result<
     }
     let feed_metadata: RssFeedMetadata = serde_json::from_value(metadata.data)
         .map_err(|e| internal("could not read the feed's metadata", e))?;
-
-    let mut items = Vec::new();
-    let mut stream = Box::pin(
-        peer.feed()
-            .newest_first()
-            .await
-            .map_err(|e| internal("could not read the feed", e))?,
-    );
-    while items.len() < item_limit {
-        let Some(item) = stream.next().await else {
-            break;
-        };
-        let item = item.map_err(|e| internal("could not read the feed", e))?;
-        // Other item kinds are left out: the schema leaves them to each client.
-        if let Some(render_item) = rss_item(item) {
-            items.push(render_item);
-        }
-    }
-    Ok(render_rss(feed_url, &feed_metadata, &items))
+    Ok(feed_metadata)
 }
 
 /// `item` as an RSS item to render, or `None` if it is not one this version can read.
@@ -196,46 +203,118 @@ fn rss_item(item: FeedItem) -> Option<RenderItem> {
     }
 }
 
+fn parse_item_key(item_key: &str) -> Result<ItemKey, HttpError> {
+    item_key.parse().map_err(|e| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            format!("{item_key:?} is not an item key: {e}"),
+        )
+    })
+}
+
+/// The RSS item `item_key` of `peer`'s feed, or `404` if it has none.
+async fn find_rss_item(peer: &Peer, item_key: ItemKey) -> Result<RenderItem, HttpError> {
+    let not_found = || HttpError(StatusCode::NOT_FOUND, "no such item".to_string());
+    let item = peer
+        .feed()
+        .get(item_key)
+        .await
+        .map_err(|e| internal("could not read the item", e))?
+        .ok_or_else(not_found)?;
+    rss_item(item).ok_or_else(not_found)
+}
+
 async fn enclosure(
     State(aggregator): State<Arc<Aggregator>>,
     Path((feed_id, item_key, index)): Path<(String, String, usize)>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     let peer = aggregator.feed(&feed_id).await?;
-    let item_key: ItemKey = item_key.parse().map_err(|e| {
-        HttpError(
-            StatusCode::BAD_REQUEST,
-            format!("{item_key:?} is not an item key: {e}"),
-        )
-    })?;
+    let item_key = parse_item_key(&item_key)?;
+    let enclosure = within(
+        aggregator.options().request_timeout,
+        "finding the enclosure",
+        async {
+            find_rss_item(&peer, item_key)
+                .await?
+                .data
+                .enclosures
+                .into_iter()
+                .nth(index)
+                .ok_or_else(|| HttpError(StatusCode::NOT_FOUND, "no such enclosure".to_string()))
+        },
+    )
+    .await?;
+    serve_stored_file(&aggregator, peer, enclosure, &headers).await
+}
+
+async fn feed_image(
+    State(aggregator): State<Arc<Aggregator>>,
+    Path(feed_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
+    let peer = aggregator.feed(&feed_id).await?;
+    let image = within(
+        aggregator.options().request_timeout,
+        "finding the feed's image",
+        async {
+            rss_feed_metadata(&peer).await?.image.ok_or_else(|| {
+                HttpError(StatusCode::NOT_FOUND, "the feed has no image".to_string())
+            })
+        },
+    )
+    .await?;
+    serve_stored_file(&aggregator, peer, image, &headers).await
+}
+
+async fn item_image(
+    State(aggregator): State<Arc<Aggregator>>,
+    Path((feed_id, item_key)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
+    let peer = aggregator.feed(&feed_id).await?;
+    let item_key = parse_item_key(&item_key)?;
+    let image = within(
+        aggregator.options().request_timeout,
+        "finding the item's image",
+        async {
+            find_rss_item(&peer, item_key)
+                .await?
+                .data
+                .image
+                .ok_or_else(|| {
+                    HttpError(StatusCode::NOT_FOUND, "the item has no image".to_string())
+                })
+        },
+    )
+    .await?;
+    serve_stored_file(&aggregator, peer, image, &headers).await
+}
+
+/// Respond with `file` from `peer`'s keyed blobs, honouring a `Range` request.
+async fn serve_stored_file(
+    aggregator: &Aggregator,
+    peer: Arc<Peer>,
+    file: StoredFile,
+    headers: &HeaderMap,
+) -> Result<Response, HttpError> {
     let options = aggregator.options();
-    let (enclosure, blob_id) = within(options.request_timeout, "finding the enclosure", async {
-        let not_found = || HttpError(StatusCode::NOT_FOUND, "no such enclosure".to_string());
-        let item = peer
-            .feed()
-            .get(item_key)
+    let blob_id = within(options.request_timeout, "looking up the file", async {
+        peer.keyed_blobs()
+            .get_id(file.blob_key.as_bytes())
             .await
-            .map_err(|e| internal("could not read the item", e))?
-            .ok_or_else(not_found)?;
-        let render_item = rss_item(item).ok_or_else(not_found)?;
-        let enclosure = render_item
-            .data
-            .enclosures
-            .into_iter()
-            .nth(index)
-            .ok_or_else(not_found)?;
-        let blob_id = peer
-            .keyed_blobs()
-            .get_id(enclosure.blob_key.as_bytes())
-            .await
-            .map_err(|e| internal("could not look up the enclosure", e))?
-            .ok_or_else(not_found)?;
-        Ok((enclosure, blob_id))
+            .map_err(|e| internal("could not look up the file", e))?
+            .ok_or_else(|| {
+                HttpError(
+                    StatusCode::NOT_FOUND,
+                    format!("blob {} is not in the store", file.blob_key),
+                )
+            })
     })
     .await?;
 
     let length = blob_id.byte_length;
-    let content_type = enclosure
+    let content_type = file
         .content_type
         .as_deref()
         .and_then(|content_type| HeaderValue::from_str(content_type).ok())

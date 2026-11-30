@@ -10,7 +10,7 @@ use hyperrss::{DhtConfig, DiscoveryOptions, FeedItem, Kind, Metadata, Peer, Swar
 use hyperrss_aggregator::{Aggregator, AggregatorOptions, router};
 use hyperrss_import::{
     RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
-    RssItemData, RssItemMetadata, StoredEnclosure,
+    RssItemData, RssItemMetadata, StoredFile,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -20,6 +20,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// from block requests multiplying in `core` (fixed in `0502ee6`); a 10-block enclosure was too
 /// small to show it.
 const ENCLOSURE_BYTES: usize = 4 * 1024 * 1024;
+const ARTWORK_BYTES: &[u8] = b"podcast artwork";
+const EPISODE_IMAGE_BYTES: &[u8] = b"episode 1 artwork";
 
 /// Start an isolated DHT and return the address to bootstrap against.
 async fn bootstrap_node() -> Result<SocketAddr> {
@@ -52,6 +54,12 @@ async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
         description: Some("Episodes for tests".to_string()),
         link: Some("https://example.com".to_string()),
         source_url: "https://example.com/feed.xml".to_string(),
+        image: Some(StoredFile {
+            blob_key: "podcast-artwork".to_string(),
+            content_type: Some("image/png".to_string()),
+            byte_length: ARTWORK_BYTES.len() as u64,
+            original_url: "https://example.com/artwork.png".to_string(),
+        }),
     };
     writer
         .feed()
@@ -59,6 +67,14 @@ async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
             Kind::new(RSS_FEED_KIND, RSS_FEED_KIND_VERSION),
             serde_json::to_value(&feed_metadata)?,
         ))
+        .await?;
+    writer
+        .keyed_blobs()
+        .put(b"podcast-artwork", ARTWORK_BYTES)
+        .await?;
+    writer
+        .keyed_blobs()
+        .put(b"episode-1-image", EPISODE_IMAGE_BYTES)
         .await?;
     writer
         .keyed_blobs()
@@ -73,12 +89,19 @@ async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
         link: Some("https://example.com/1".to_string()),
         summary: Some("The first one".to_string()),
         content: None,
-        enclosures: vec![StoredEnclosure {
+        enclosures: vec![StoredFile {
             blob_key: "episode-1-audio".to_string(),
             content_type: Some("audio/mpeg".to_string()),
             byte_length: ENCLOSURE_BYTES as u64,
             original_url: "https://example.com/1.mp3".to_string(),
         }],
+        image: Some(StoredFile {
+            blob_key: "episode-1-image".to_string(),
+            content_type: Some("image/jpeg".to_string()),
+            byte_length: EPISODE_IMAGE_BYTES.len() as u64,
+            original_url: "https://example.com/1.jpg".to_string(),
+        }),
+        duration_seconds: Some(1234),
     };
     writer
         .feed()
@@ -101,13 +124,14 @@ async fn serve(aggregator: Arc<Aggregator>) -> Result<String> {
     Ok(origin)
 }
 
-/// The `url` attribute of the first `<enclosure>` in an RSS document.
-fn enclosure_url(rss: &str) -> &str {
+/// The value of the first attribute that `prefix` ends in, such as `<enclosure url="`, in an RSS
+/// document.
+fn first_attribute<'rss>(rss: &'rss str, prefix: &str) -> &'rss str {
     let after = rss
-        .split_once("<enclosure url=\"")
-        .expect("the RSS has an enclosure")
+        .split_once(prefix)
+        .unwrap_or_else(|| panic!("the RSS has no {prefix}: {rss}"))
         .1;
-    &after[..after.find('"').expect("the url attribute is closed")]
+    &after[..after.find('"').expect("the attribute is closed")]
 }
 
 /// The whole path a podcast app takes: subscribe to the aggregator's RSS URL for a feed found only
@@ -141,7 +165,11 @@ async fn a_followed_feed_is_served_as_rss_with_playable_enclosures() -> Result<(
     let rss = response.text().await?;
     assert!(rss.contains("<title>A test podcast</title>"), "{rss}");
     assert!(rss.contains("<title>Episode 1</title>"), "{rss}");
-    let enclosure = enclosure_url(&rss).to_string();
+    assert!(
+        rss.contains("<itunes:duration>1234</itunes:duration>"),
+        "{rss}"
+    );
+    let enclosure = first_attribute(&rss, "<enclosure url=\"").to_string();
     assert!(enclosure.starts_with(&origin), "{enclosure}");
 
     let whole = http.get(&enclosure).send().await?;
@@ -180,6 +208,30 @@ async fn a_followed_feed_is_served_as_rss_with_playable_enclosures() -> Result<(
         past_the_end.headers()["content-range"],
         format!("bytes */{ENCLOSURE_BYTES}").as_str()
     );
+
+    // The channel's artwork comes before any item's image.
+    let feed_base = rss_url.trim_end_matches("/rss.xml");
+    let image_urls: Vec<&str> = rss
+        .split("<itunes:image href=\"")
+        .skip(1)
+        .map(|after| &after[..after.find('"').expect("the attribute is closed")])
+        .collect();
+    let item_key = enclosure
+        .split("/items/")
+        .nth(1)
+        .and_then(|after| after.split('/').next())
+        .expect("the enclosure URL names its item");
+    let episode_image = format!("{feed_base}/items/{item_key}/image");
+    assert_eq!(image_urls, [format!("{feed_base}/image"), episode_image]);
+    for (url, content_type, bytes) in [
+        (image_urls[0], "image/png", ARTWORK_BYTES),
+        (image_urls[1], "image/jpeg", EPISODE_IMAGE_BYTES),
+    ] {
+        let image = http.get(url).send().await?;
+        assert_eq!(image.status(), 200, "{url}");
+        assert_eq!(image.headers()["content-type"], content_type);
+        assert_eq!(image.bytes().await?, bytes);
+    }
 
     let index = http.get(format!("{origin}/")).send().await?.text().await?;
     assert!(index.contains(&rss_url), "{index}");
