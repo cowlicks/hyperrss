@@ -12,6 +12,8 @@ data-encoding = "2.6.0"
 feed-rs = "3.1"
 # The version feed-rs 3.1 uses, for its dates.
 jiff = "1"
+# The version feed-rs 3.1 uses, to read <itunes:image> by namespace.
+quick-xml = "0.42"
 futures-lite = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

@@ -36,6 +36,8 @@ struct FixtureEntry {
     image: Option<&'static str>,
     /// Text of an `<itunes:duration>`.
     duration: Option<&'static str>,
+    /// File name of a `<media:content type="image/png">` served under `/files/`.
+    media_content_image: Option<&'static str>,
 }
 
 fn entry(guid: &'static str, day: u32, enclosure: Option<&'static str>) -> FixtureEntry {
@@ -46,6 +48,7 @@ fn entry(guid: &'static str, day: u32, enclosure: Option<&'static str>) -> Fixtu
         enclosure,
         image: None,
         duration: None,
+        media_content_image: None,
     }
 }
 
@@ -59,6 +62,8 @@ struct ServerState {
     file_requests: HashMap<String, usize>,
     /// File name of the channel's `<itunes:image>`, served under `/files/`.
     feed_image: Option<&'static str>,
+    /// File name of the channel's RSS `<image>`, served under `/files/`.
+    feed_rss_image: Option<&'static str>,
 }
 
 /// A local HTTP server serving `/feed.xml` (RSS 2.0, newest entry first) and `/files/{name}`.
@@ -95,6 +100,10 @@ impl FixtureServer {
 
     fn set_feed_image(&self, name: Option<&'static str>) {
         self.state.lock().unwrap().feed_image = name;
+    }
+
+    fn set_feed_rss_image(&self, name: Option<&'static str>) {
+        self.state.lock().unwrap().feed_rss_image = name;
     }
 
     fn file_requests(&self, name: &str) -> usize {
@@ -134,6 +143,12 @@ async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoRespo
                 .image
                 .map(|name| format!(r#"<itunes:image href="{base_url}/files/{name}"/>"#))
                 .unwrap_or_default();
+            let media_content_image = entry
+                .media_content_image
+                .map(|name| {
+                    format!(r#"<media:content url="{base_url}/files/{name}" medium="image" type="image/png"/>"#)
+                })
+                .unwrap_or_default();
             let duration = entry
                 .duration
                 .map(|duration| format!("<itunes:duration>{duration}</itunes:duration>"))
@@ -141,7 +156,7 @@ async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoRespo
             format!(
                 "<item><guid>{}</guid><title>{}</title><link>{base_url}/{}</link>\
                  <description>about {}</description>\
-                 <pubDate>{:02} Jan 2025 00:00:00 GMT</pubDate>{enclosure}{image}{duration}</item>",
+                 <pubDate>{:02} Jan 2025 00:00:00 GMT</pubDate>{media_content_image}{enclosure}{image}{duration}</item>",
                 entry.guid, entry.title, entry.guid, entry.title, entry.day
             )
         })
@@ -150,11 +165,18 @@ async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoRespo
         .feed_image
         .map(|name| format!(r#"<itunes:image href="{base_url}/files/{name}"/>"#))
         .unwrap_or_default();
+    let feed_rss_image = state
+        .feed_rss_image
+        .map(|name| {
+            format!("<image><url>{base_url}/files/{name}</url><title>Fixture podcast</title><link>{base_url}</link></image>")
+        })
+        .unwrap_or_default();
     let xml = format!(
         r#"<?xml version="1.0"?><rss version="2.0"
-        xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+        xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+        xmlns:media="http://search.yahoo.com/mrss/"><channel>
         <title>Fixture podcast</title><link>{base_url}</link><description>For tests</description>
-        {feed_image}{items}</channel></rss>"#
+        {feed_image}{feed_rss_image}{items}</channel></rss>"#
     );
     ([("content-type", "application/rss+xml")], xml)
 }
@@ -626,5 +648,82 @@ async fn a_failed_image_download_leaves_the_image_out() -> TestResult {
     server.set_failing("artwork.png", false);
     importer.import_once().await?;
     assert!(feed_metadata(&peer).await.image.is_some());
+    Ok(())
+}
+
+/// RSS 2.0 caps `<image>` at 144x400 px; podcast apps want the square `<itunes:image>`.
+#[tokio::test]
+async fn the_itunes_artwork_is_stored_rather_than_a_small_rss_image() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("artwork.png", b"square podcast artwork");
+    server.add_file("logo.png", b"small logo");
+    server.set_feed_image(Some("artwork.png"));
+    server.set_feed_rss_image(Some("logo.png"));
+    server.set_entries(&[entry("one", 1, None)]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    importer.import_once().await?;
+
+    let artwork = feed_metadata(&peer)
+        .await
+        .image
+        .expect("the artwork was stored");
+    assert_eq!(
+        artwork.original_url,
+        format!("{}/files/artwork.png", server.base_url)
+    );
+    assert_eq!(server.file_requests("logo.png"), 0);
+    Ok(())
+}
+
+/// A `<media:content>` image used to be taken as an enclosure, so its failed download stopped the
+/// pass at its entry for good.
+#[tokio::test]
+async fn a_media_content_image_is_the_items_image_and_its_failure_does_not_block_the_item()
+-> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("one.mp3", b"episode one audio");
+    server.add_file("featured.png", b"featured image");
+    server.add_file("broken.png", b"never served");
+    server.set_failing("broken.png", true);
+    server.set_entries(&[
+        FixtureEntry {
+            media_content_image: Some("featured.png"),
+            ..entry("one", 1, Some("one.mp3"))
+        },
+        FixtureEntry {
+            media_content_image: Some("broken.png"),
+            ..entry("two", 2, None)
+        },
+    ]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.appended.len(), 2);
+    let items = imported_items(&peer).await;
+    let (_, one) = &items[0];
+    let enclosure_urls: Vec<&str> = one
+        .enclosures
+        .iter()
+        .map(|enclosure| enclosure.original_url.as_str())
+        .collect();
+    assert_eq!(
+        enclosure_urls,
+        [format!("{}/files/one.mp3", server.base_url)]
+    );
+    let image = one
+        .image
+        .as_ref()
+        .expect("the featured image is the item's image");
+    let stored = peer.keyed_blobs().get(image.blob_key.as_bytes()).await?;
+    assert_eq!(stored.as_deref(), Some(&b"featured image"[..]));
+    let (_, two) = &items[1];
+    assert_eq!(two.image, None);
+    assert!(two.enclosures.is_empty());
     Ok(())
 }

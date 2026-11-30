@@ -257,7 +257,7 @@ A feed mirrored from an RSS or Atom feed by `hyperrss-import`.
 | `description` | string, optional | its description or subtitle |
 | `link` | string, optional | its website |
 | `source_url` | string | the URL it was imported from |
-| `image` | file object, optional | its image (podcast artwork), stored as a blob |
+| `image` | file object, optional | its image (podcast artwork), stored as a blob: its channel `<itunes:image>`, otherwise its RSS `<image>` or Atom logo |
 
 ### Item kinds
 
@@ -283,7 +283,7 @@ An entry imported from an RSS or Atom feed by `hyperrss-import`.
 | `summary` | string, optional | its summary or description, usually HTML |
 | `content` | string, optional | its full content, usually HTML |
 | `enclosures` | array of file objects | its enclosures, in the order the source lists them |
-| `image` | file object, optional | its own image (a podcast episode's `<itunes:image>`) |
+| `image` | file object, optional | its own image: a podcast episode's `<itunes:image>` or `<media:thumbnail>`, otherwise its first image in `<media:content>` |
 | `duration_seconds` | integer, optional | how long its media plays, in whole seconds (`<itunes:duration>`) |
 
 A file object, for an enclosure or an image stored as a blob:

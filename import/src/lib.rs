@@ -33,13 +33,23 @@
 //! blobs too. A failed image download is logged and leaves the image out, where a failed enclosure
 //! download stops the pass.
 //!
+//! The feed's image is its channel-level `<itunes:image>` when it has one, otherwise its RSS
+//! `<image>` or Atom logo. An entry's image is its `<itunes:image>` or `<media:thumbnail>`,
+//! otherwise its first image in `<media:content>`; images are never taken as enclosures. Atom
+//! `rel="enclosure"` links and JSON Feed attachments are enclosures, as RSS `<enclosure>`s are.
+//!
 //! Not yet handled: images inside an entry's HTML, and changes to entries already imported.
 
 use std::{collections::HashSet, time::Duration};
 
-use feed_rs::model::{Entry, Feed as SourceFeed, Link, Text};
+use feed_rs::model::{Entry, Feed as SourceFeed, FeedType, Link, MediaContent, Text};
 use futures_lite::StreamExt;
 use hyperrss::{FeedError, FeedItem, ItemKey, KeyedBlobsError, Kind, Metadata, Peer};
+use quick_xml::{
+    XmlVersion,
+    events::Event,
+    name::{Namespace, ResolveResult},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -277,7 +287,7 @@ impl<'peer> RssImporter<'peer> {
         let body = self.download(&self.source_url).await?;
         let source = parse_source_feed(&body, &self.source_url)?;
         let mut report = ImportReport {
-            metadata_updated: self.update_metadata(&source).await?,
+            metadata_updated: self.update_metadata(&source, &body).await?,
             ..ImportReport::default()
         };
 
@@ -289,7 +299,9 @@ impl<'peer> RssImporter<'peer> {
             "fetched source feed"
         );
         for (source_id, entry) in new_entries {
-            let item = self.item_from_entry(source_id.clone(), entry).await?;
+            let item = self
+                .item_from_entry(source_id.clone(), entry, &source.feed_type)
+                .await?;
             self.peer.feed().append(&item).await?;
             self.imported_source_ids.insert(source_id);
             report.appended.push(item.key());
@@ -328,7 +340,11 @@ impl<'peer> RssImporter<'peer> {
 
     /// Set the feed's metadata from `source`, unless it is already that. Returns whether it
     /// changed. The feed's image is downloaded only when its URL changed.
-    async fn update_metadata(&self, source: &SourceFeed) -> Result<bool, ImportError> {
+    async fn update_metadata(
+        &self,
+        source: &SourceFeed,
+        source_body: &[u8],
+    ) -> Result<bool, ImportError> {
         let current_metadata = self.peer.feed().metadata().await?;
         let current_image = current_metadata
             .as_ref()
@@ -336,7 +352,9 @@ impl<'peer> RssImporter<'peer> {
                 serde_json::from_value::<RssFeedMetadata>(metadata.data.clone()).ok()
             })
             .and_then(|data| data.image);
-        let image = match source.logo.as_ref().map(|logo| logo.uri.as_str()) {
+        let image_url = channel_itunes_image_url(source_body, &self.source_url)
+            .or_else(|| source.logo.as_ref().map(|logo| logo.uri.clone()));
+        let image = match image_url.as_deref() {
             None => None,
             Some(url) => match current_image {
                 Some(current) if current.original_url == url => Some(current),
@@ -388,13 +406,14 @@ impl<'peer> RssImporter<'peer> {
         &self,
         source_id: String,
         entry: &Entry,
+        source_feed_type: &FeedType,
     ) -> Result<FeedItem, ImportError> {
         let mut enclosures = Vec::new();
-        for (url, content_type) in enclosure_urls(entry) {
+        for (url, content_type) in enclosure_urls(entry, source_feed_type) {
             enclosures.push(self.store_enclosure(url, content_type).await?);
         }
         let image = match entry_image_url(entry) {
-            Some(url) => self.store_image(url).await?,
+            Some(url) => self.store_image(&url).await?,
             None => None,
         };
         let metadata = RssItemMetadata {
@@ -478,14 +497,68 @@ impl<'peer> RssImporter<'peer> {
 }
 
 /// The URL of `entry`'s own image: the first thumbnail of its media, which is where `feed-rs` puts
-/// `<itunes:image>` (and `<media:thumbnail>`).
-fn entry_image_url(entry: &Entry) -> Option<&str> {
-    entry
+/// `<itunes:image>` and `<media:thumbnail>`, otherwise its first image in `<media:content>` (how
+/// WordPress and others give a post's featured image).
+fn entry_image_url(entry: &Entry) -> Option<String> {
+    let first_thumbnail = entry
         .media
         .iter()
         .flat_map(|media| &media.thumbnails)
-        .map(|thumbnail| thumbnail.image.uri.as_str())
-        .next()
+        .map(|thumbnail| thumbnail.image.uri.clone())
+        .next();
+    first_thumbnail.or_else(|| {
+        entry
+            .media
+            .iter()
+            .flat_map(|media| &media.content)
+            .filter(|content| is_image(content))
+            .find_map(|content| content.url.as_ref().map(ToString::to_string))
+    })
+}
+
+/// The namespace of `<itunes:...>` elements.
+const ITUNES_NAMESPACE: &str = "http://www.itunes.com/dtds/podcast-1.0.dtd";
+
+/// The `href` of the channel's own `<itunes:image>`, resolved against `source_url`, read from the
+/// raw feed. `feed-rs` gives one feed image, and when a channel has both, the plain RSS `<image>`
+/// wins: RSS 2.0 caps that at 144x400 px, while Apple requires `<itunes:image>` to be square
+/// artwork of 1400 to 3000 px, which podcast apps want. Matched by namespace, not prefix. `None`
+/// if there is none before the first item, or the feed cannot be read this way (such as a non-UTF-8
+/// feed, which `feed-rs` decodes but this does not).
+fn channel_itunes_image_url(source_body: &[u8], source_url: &str) -> Option<String> {
+    let mut reader = quick_xml::NsReader::from_reader(source_body);
+    loop {
+        let (namespace, event) = match reader.read_resolved_event() {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                debug!(error = %e, "could not read the source feed for <itunes:image>");
+                return None;
+            }
+        };
+        let element = match &event {
+            Event::Start(element) | Event::Empty(element) => element,
+            Event::Eof => return None,
+            _ => continue,
+        };
+        let local_name = element.local_name().into_inner();
+        // Item elements come after the channel's own, and their <itunes:image> is the episode's.
+        if matches!(local_name, "item" | "entry") {
+            return None;
+        }
+        let is_itunes =
+            matches!(namespace, ResolveResult::Bound(Namespace(uri)) if uri == ITUNES_NAMESPACE);
+        if is_itunes && local_name == "image" {
+            let href = element
+                .try_get_attribute("href")
+                .ok()??
+                .normalized_value(XmlVersion::Implicit1_0)
+                .ok()?;
+            return reqwest::Url::parse(source_url)
+                .and_then(|base| base.join(href.trim()))
+                .map(String::from)
+                .ok();
+        }
+    }
 }
 
 /// Check that `peer`'s feed is one this importer may write to: one with no feed kind yet, or of
@@ -565,7 +638,7 @@ fn source_id(entry: &Entry) -> Option<String> {
         .as_ref()
         .and_then(|content| content.body.as_deref());
     let published = entry.published.as_ref().map(rfc3339_utc);
-    let enclosures: Vec<String> = enclosure_urls(entry).map(|(url, _)| url).collect();
+    let enclosures = media_content_urls_for_source_id(entry);
     let parts = [
         summary.unwrap_or_default(),
         content.unwrap_or_default(),
@@ -617,22 +690,69 @@ fn entries_newest_first(source: &SourceFeed) -> Vec<&Entry> {
     entries
 }
 
-/// The URL and declared MIME type of each of `entry`'s enclosures, each URL once. `feed-rs` puts
-/// RSS `<enclosure>`s, Media RSS content and Atom `rel="enclosure"` links in `entry.media`, and
-/// many podcast feeds list every episode both as an `<enclosure>` and as `<media:content>`.
-fn enclosure_urls(entry: &Entry) -> impl Iterator<Item = (String, Option<String>)> + '_ {
+/// The URL and declared MIME type of each of `entry`'s enclosures, each URL once: RSS
+/// `<enclosure>`s and Media RSS content, which `feed-rs` puts in `entry.media`, then Atom
+/// `rel="enclosure"` links and JSON Feed attachments, which it leaves in `entry.links`. `feed-rs`
+/// gives an attachment no `rel`, only a type, which a JSON Feed item's other links lack; an Atom
+/// link can have a type whatever its `rel`, hence `source_feed_type`. Many
+/// podcast feeds list every episode both as an `<enclosure>` and as `<media:content>`. Images are
+/// left out: they are the entry's image (see [`entry_image_url`]), not something to play.
+fn enclosure_urls(entry: &Entry, source_feed_type: &FeedType) -> Vec<(String, Option<String>)> {
+    let from_media = entry
+        .media
+        .iter()
+        .flat_map(|media| &media.content)
+        .filter(|content| !is_image(content))
+        .filter_map(|content| {
+            let url = content.url.as_ref()?.to_string();
+            Some((url, content.content_type.as_ref().map(ToString::to_string)))
+        });
+    let from_links = entry
+        .links
+        .iter()
+        .filter(|link| match source_feed_type {
+            FeedType::JSON => link.media_type.is_some(),
+            _ => link.rel.as_deref() == Some("enclosure"),
+        })
+        .map(|link| (link.href.clone(), link.media_type.clone()));
+    let mut seen_urls = HashSet::new();
+    from_media
+        .chain(from_links)
+        .filter(|(url, _)| seen_urls.insert(url.clone()))
+        .collect()
+}
+
+/// Whether `content` is an image: by its declared type, or for one without a type, by the URL's
+/// file extension. `feed-rs` does not keep Media RSS's `medium="image"`.
+fn is_image(content: &MediaContent) -> bool {
+    if let Some(content_type) = &content.content_type {
+        return content_type.to_string().starts_with("image/");
+    }
+    let Some(url) = &content.url else {
+        return false;
+    };
+    let extension = url
+        .path()
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    matches!(
+        extension.as_deref(),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "svg")
+    )
+}
+
+/// Every URL in `entry.media`'s content, each once, as [`enclosure_urls`] gave them before it left
+/// out images and added links. Part of [`source_id`]'s hash for entries without an id, so it must
+/// not change: a different list would make those entries look new and import them again.
+fn media_content_urls_for_source_id(entry: &Entry) -> Vec<String> {
     let mut seen_urls = HashSet::new();
     entry
         .media
         .iter()
         .flat_map(|media| &media.content)
-        .filter_map(move |content| {
-            let url = content.url.as_ref()?.to_string();
-            if !seen_urls.insert(url.clone()) {
-                return None;
-            }
-            Some((url, content.content_type.as_ref().map(ToString::to_string)))
-        })
+        .filter_map(|content| content.url.as_ref().map(ToString::to_string))
+        .filter(|url| seen_urls.insert(url.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -713,6 +833,121 @@ mod test {
         assert_eq!(rfc3339_utc(&before_1970), "1969-12-31T23:59:59.500+00:00");
     }
 
+    const PODCAST_ARTWORK_FEED: &str = r#"<?xml version="1.0"?>
+        <rss version="2.0" xmlns:it="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+        <title>T</title>
+        <image><url>https://example.com/logo-144.png</url><title>T</title><link>https://e.com</link></image>
+        <it:image href="artwork/square-3000.jpg"/>
+        <item><guid>a</guid><it:image href="https://example.com/episode.jpg"/></item>
+        </channel></rss>"#;
+
+    /// Matched by namespace (this feed binds it to `it:`), and resolved against the feed's URL.
+    #[test]
+    fn the_channels_itunes_image_is_preferred_to_its_rss_image() {
+        assert_eq!(
+            parse(PODCAST_ARTWORK_FEED)
+                .logo
+                .map(|logo| logo.uri)
+                .as_deref(),
+            Some("https://example.com/logo-144.png"),
+            "what feed-rs picks, which is why this lookup exists"
+        );
+        assert_eq!(
+            channel_itunes_image_url(
+                PODCAST_ARTWORK_FEED.as_bytes(),
+                "https://example.com/feed.xml"
+            )
+            .as_deref(),
+            Some("https://example.com/artwork/square-3000.jpg")
+        );
+    }
+
+    #[test]
+    fn an_episodes_itunes_image_is_not_the_channels() {
+        let only_an_episode_image = r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+            <channel><title>T</title>
+            <item><guid>a</guid><itunes:image href="https://example.com/episode.jpg"/></item>
+            </channel></rss>"#;
+        assert_eq!(
+            channel_itunes_image_url(
+                only_an_episode_image.as_bytes(),
+                "https://example.com/feed.xml"
+            ),
+            None
+        );
+        assert_eq!(
+            channel_itunes_image_url(b"not xml <<<", "https://example.com/feed.xml"),
+            None
+        );
+    }
+
+    const MEDIA_CONTENT_IMAGE_FEED: &str = r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>T</title><item><guid>a</guid>
+        <media:content url="https://example.com/featured.jpg" medium="image" type="image/jpeg"/>
+        <media:content url="https://example.com/untyped.png"/>
+        <enclosure url="https://example.com/a.mp3" length="3" type="audio/mpeg"/>
+        </item></channel></rss>"#;
+
+    /// WordPress gives a post's featured image as `<media:content medium="image">`.
+    #[test]
+    fn media_content_images_are_the_entrys_image_not_enclosures() {
+        let feed = parse(MEDIA_CONTENT_IMAGE_FEED);
+        let entry = &feed.entries[0];
+        let enclosures: Vec<String> = enclosure_urls(entry, &feed.feed_type)
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect();
+        assert_eq!(enclosures, ["https://example.com/a.mp3"]);
+        assert_eq!(
+            entry_image_url(entry).as_deref(),
+            Some("https://example.com/featured.jpg")
+        );
+    }
+
+    /// Part of `source_id`'s hash for entries without an id: images stay in it, and links stay out.
+    #[test]
+    fn the_urls_hashed_into_a_source_id_are_unchanged() {
+        let feed = parse(MEDIA_CONTENT_IMAGE_FEED);
+        assert_eq!(
+            media_content_urls_for_source_id(&feed.entries[0]),
+            [
+                "https://example.com/featured.jpg",
+                "https://example.com/untyped.png",
+                "https://example.com/a.mp3"
+            ]
+        );
+    }
+
+    #[test]
+    fn atom_and_json_feed_enclosures_are_found() {
+        let atom = parse(
+            r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>A</title><id>x</id>
+            <updated>2025-01-01T00:00:00Z</updated><entry><id>e</id><title>E</title>
+            <updated>2025-01-01T00:00:00Z</updated>
+            <link rel="alternate" href="https://example.com/post"/>
+            <link rel="enclosure" href="https://example.com/e.mp3" type="audio/mpeg" length="1"/>
+            </entry></feed>"#,
+        );
+        assert_eq!(
+            enclosure_urls(&atom.entries[0], &atom.feed_type),
+            [(
+                "https://example.com/e.mp3".to_string(),
+                Some("audio/mpeg".to_string())
+            )]
+        );
+        let json_feed = parse(
+            r#"{"version": "https://jsonfeed.org/version/1.1", "title": "J", "items": [{"id": "1",
+            "content_text": "x", "attachments": [{"url": "https://example.com/j.mp3", "mime_type": "audio/mpeg"}]}]}"#,
+        );
+        assert_eq!(
+            enclosure_urls(&json_feed.entries[0], &json_feed.feed_type),
+            [(
+                "https://example.com/j.mp3".to_string(),
+                Some("audio/mpeg".to_string())
+            )]
+        );
+    }
+
     /// Seen on a real podcast feed (Skeptoid): without this, every episode is downloaded twice.
     #[test]
     fn an_enclosure_also_listed_as_media_content_is_found_once() {
@@ -723,7 +958,8 @@ mod test {
             <media:content url="https://example.com/a.mp3" fileSize="3" type="audio/mpeg"/>
             </item></channel></rss>"#,
         );
-        let urls: Vec<String> = enclosure_urls(&feed.entries[0])
+        let urls: Vec<String> = enclosure_urls(&feed.entries[0], &feed.feed_type)
+            .into_iter()
             .map(|(url, _)| url)
             .collect();
         assert_eq!(urls, ["https://example.com/a.mp3"]);
@@ -736,7 +972,7 @@ mod test {
             <enclosure url="https://example.com/a.mp3" length="3" type="audio/mpeg"/>
             </item></channel></rss>"#,
         );
-        let enclosures: Vec<_> = enclosure_urls(&feed.entries[0]).collect();
+        let enclosures = enclosure_urls(&feed.entries[0], &feed.feed_type);
         assert_eq!(
             enclosures,
             [(
