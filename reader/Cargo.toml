@@ -1,0 +1,21 @@
+[package]
+name = "hyperrss-reader"
+version = "0.1.0"
+edition = "2024"
+description = "A minimal RSS reader for testing: fetch one feed over HTTP and show it in the browser"
+license = "MIT OR Apache-2.0"
+
+# Reads feeds over HTTP like any other RSS client, so it deliberately does not depend on
+# `hyperrss`, `hyperrss-import` or any Hypercore crate. It works the same against an original feed
+# and against `hyperrss-aggregator`'s RSS.
+[dependencies]
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+feed-rs = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

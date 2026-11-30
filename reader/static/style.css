@@ -1,0 +1,65 @@
+:root {
+  --page-background: #fafaf8;
+  --card-background: #ffffff;
+  --text: #1c1c1a;
+  --muted-text: #6b6b66;
+  --border: #e2e2dc;
+  --accent: #2f6fb0;
+  --error-background: #fdecea;
+  --error-text: #8a1c12;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page-background: #161615;
+    --card-background: #20201e;
+    --text: #e8e8e3;
+    --muted-text: #9a9a93;
+    --border: #34342f;
+    --accent: #7fb2e5;
+    --error-background: #3a1714;
+    --error-text: #f4b4ab;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 52rem;
+  padding: 1.5rem 1rem 4rem;
+  background: var(--page-background);
+  color: var(--text);
+  font: 16px/1.5 system-ui, sans-serif;
+}
+a { color: var(--accent); }
+#feed-header { display: flex; gap: 1rem; align-items: flex-start; }
+#feed-header > div { flex: 1; min-width: 0; }
+#feed-artwork { width: 8rem; height: 8rem; object-fit: cover; border-radius: 0.5rem; flex: none; }
+h1 { margin: 0 0 0.25rem; font-size: 1.6rem; line-height: 1.2; }
+h2 { margin: 0; font-size: 1.15rem; line-height: 1.3; }
+.meta { margin: 0.15rem 0; color: var(--muted-text); font-size: 0.875rem; overflow-wrap: anywhere; }
+.meta > * + *::before { content: " · "; }
+#feed-error {
+  padding: 0.75rem 1rem; border-radius: 0.5rem;
+  background: var(--error-background); color: var(--error-text);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+button {
+  font: inherit; padding: 0.35rem 0.8rem; border-radius: 0.4rem;
+  border: 1px solid var(--border); background: var(--card-background); color: var(--text);
+  cursor: pointer;
+}
+.item {
+  display: flex; gap: 1rem; margin-top: 1rem; padding: 1rem;
+  background: var(--card-background); border: 1px solid var(--border); border-radius: 0.6rem;
+}
+.item > div { flex: 1; min-width: 0; }
+.item-image { width: 5.5rem; height: 5.5rem; object-fit: cover; border-radius: 0.4rem; flex: none; }
+.enclosure { margin: 0.6rem 0 0; }
+.enclosure audio, .enclosure video { width: 100%; }
+.enclosure video, .enclosure img { max-height: 24rem; max-width: 100%; display: block; }
+.item-html { width: 100%; border: 0; margin-top: 0.5rem; display: block; }
+details { margin-top: 0.5rem; }
+summary { cursor: pointer; color: var(--muted-text); font-size: 0.875rem; }
+@media (max-width: 30rem) {
+  #feed-header, .item { flex-direction: column; }
+}

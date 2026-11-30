@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hyperrss reader</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="feed-header">
+  <img id="feed-artwork" alt="" hidden>
+  <div>
+    <h1 id="feed-title">Loading…</h1>
+    <p class="meta"><a id="feed-link" hidden></a> <span id="feed-url"></span></p>
+    <div id="feed-description"></div>
+  </div>
+  <button id="reload-button" type="button">Reload</button>
+</header>
+<p id="feed-error" role="alert" hidden></p>
+<main id="feed-items"></main>
+<script src="/app.js"></script>
+</body>
+</html>
