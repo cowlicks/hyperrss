@@ -1,52 +1,27 @@
-//! Follow hyperrss feeds and serve them as plain RSS, so existing podcast and feed apps can
-//! subscribe to them.
+//! Follow hyperrss feeds: the library an application that subscribes to many feeds is built on.
 //!
-//! An [`Aggregator`] follows any number of feeds over one [`Corestore`] and one swarm, and
-//! [`router`] serves each `hyperrss/rss-feed` feed as an RSS 2.0 document whose file URLs
-//! (enclosures, images, and media embedded in items' HTML) point back at the aggregator, which
-//! streams them from the peer-to-peer network (with HTTP Range support, so players can seek):
+//! An [`Aggregator`] follows any number of feeds over one [`Corestore`] and one swarm. An
+//! application [`follow`](Aggregator::follow)s and [`unfollow`](Aggregator::unfollow)s feeds, lists
+//! them with [`feed_statuses`](Aggregator::feed_statuses), fetches their newest items with
+//! [`refresh_all`](Aggregator::refresh_all), and reads each one through its [`Peer`]
+//! ([`Aggregator::feed`]). [`rss_document`] renders a `hyperrss/rss-feed` feed as RSS 2.0 for
+//! existing podcast and feed apps.
 //!
-//! - `GET /`: the followed feeds and their RSS URLs, as plain text. Only in [`router`].
-//! - `GET /feeds/{feed_id}/rss.xml`: a feed as RSS 2.0.
-//! - `GET /feeds/{feed_id}/blobs/{blob_key}`: a file's bytes, by its blob key (its SHA-256). The
-//!   feed stores blob references, `hyperrss-blob:<blob_key>`, which the RSS document turns into
-//!   these URLs.
+//! This crate does no networking of its own beyond the swarm, and no HTTP. Serving feeds over HTTP
+//! (RSS documents, files with Range support, a JSON API) is `hyperrss-aggregator-http`'s job,
+//! which is also the standalone `hyperrss-aggregator` binary. An application may use that, or
+//! serve feeds its own way.
 //!
-//! And a JSON API for an application managing the followed feeds:
-//!
-//! - `GET /api/feeds`: every followed feed's [`FeedStatus`] ([`Aggregator::feed_statuses`]), plus
-//!   `rss_url` and `image_url`. Reads only what is held; updates nothing.
-//! - `POST /api/feeds` with `{"feed_id": "..."}`: follow a feed ([`Aggregator::follow`]). `201` if
-//!   newly followed, `200` if already, `400` if not a feed id. Body: `{"newly_followed": bool}`.
-//! - `DELETE /api/feeds/{feed_id}`: unfollow a feed ([`Aggregator::unfollow`]). `204`, or `404` if
-//!   not followed.
-//! - `POST /api/refresh`: update every followed feed and read its newest items
-//!   ([`Aggregator::refresh_all`]), then the same body as `GET /api/feeds`. Takes up to about
-//!   [`AggregatorOptions::open_timeout`] plus the update and read timeouts.
-//!
-//! The JSON API has no authentication: anyone who can reach the aggregator can follow and
-//! unfollow. Keep it on a loopback address (the binary's default) unless that is acceptable.
-//!
-//! # Embedding
-//!
-//! The [`Aggregator`] is a library first, for applications that subscribe to feeds. Open one,
-//! [`follow`](Aggregator::follow) feeds, and call it directly, or merge [`feed_routes`] into the
-//! application's own HTTP server: it owns the paths under `/feeds/` and `/api/` and nothing else,
-//! so the application keeps `/` and everything outside those. [`router`] is the standalone
-//! binary's: [`feed_routes`] plus the index.
+//! # What happens when
 //!
 //! Nothing happens on [`Aggregator::open`] beyond announcing the followed feeds on the DHT. A feed
-//! is opened on first use (a request for it, [`Aggregator::feed_statuses`] or
+//! is opened on first use ([`Aggregator::feed`], [`Aggregator::feed_statuses`] or
 //! [`Aggregator::refresh_all`]), and once open it seeds the blocks this aggregator holds. It never
-//! downloads blocks of its own accord: only what is read (an RSS request, a file served, a
+//! downloads blocks of its own accord: only what is read (a document rendered, a file read, a
 //! refresh's newest items) is fetched.
 //!
-//! This is the Rust counterpart of JS hyper-rss's aggregator, with standard RSS as its interface
-//! instead of JS's JSON-RPC and web UI. Only clients that fetch feeds on the same machine or
-//! network can use it: podcast apps that poll feeds from their own servers cannot reach it.
+//! This is the Rust counterpart of JS hyper-rss's aggregator.
 
-mod http;
-mod range;
 mod rss;
 mod status;
 
@@ -66,7 +41,7 @@ use thiserror::Error;
 use tokio::{sync::OnceCell, task::JoinHandle};
 use tracing::{debug, info, warn};
 
-pub use http::{feed_routes, router};
+pub use rss::{RssDocumentError, rss_document};
 pub use status::{FeedStatus, FeedSummary, ItemSummary, LastUpdate};
 
 /// File in the storage directory listing the followed feeds, as a JSON array of feed ids.
@@ -133,17 +108,12 @@ pub struct AggregatorOptions {
     /// the last lookup is still found. Defaults to 15 seconds.
     pub lookup_interval: Duration,
     /// How long fetching a feed's newest state from its peers may take, before serving what the
-    /// aggregator already has. Done when a feed is first opened and on every RSS request.
-    /// Defaults to 10 seconds.
+    /// aggregator already has. Done by [`Aggregator::feed`] once per session, and by
+    /// [`Aggregator::refresh_all`]. Defaults to 10 seconds.
     pub update_timeout: Duration,
-    /// How long a request waits to read a feed's items, or an item, before failing with
-    /// `504 Gateway Timeout`. Defaults to 60 seconds.
-    pub request_timeout: Duration,
-    /// How long streaming an enclosure waits for each block before ending the response.
+    /// How long [`Aggregator::refresh_all`] waits to read each feed's metadata and newest items.
     /// Defaults to 60 seconds.
-    pub block_timeout: Duration,
-    /// The most items an RSS document holds, the newest ones. Defaults to 100.
-    pub rss_item_limit: usize,
+    pub refresh_read_timeout: Duration,
     /// How long [`Aggregator::feed_statuses`] waits to open and read each feed. It reads what the
     /// aggregator already holds, which is quick; a feed never fetched, or one whose newest blocks
     /// a peer has announced but not yet sent, is reported as a problem instead of holding up the
@@ -159,9 +129,7 @@ impl Default for AggregatorOptions {
             open_timeout: Duration::from_secs(30),
             lookup_interval: Duration::from_secs(15),
             update_timeout: Duration::from_secs(10),
-            request_timeout: Duration::from_secs(60),
-            block_timeout: Duration::from_secs(60),
-            rss_item_limit: 100,
+            refresh_read_timeout: Duration::from_secs(60),
             feed_status_timeout: Duration::from_secs(2),
             recent_item_count: 3,
         }
@@ -336,7 +304,7 @@ impl Aggregator {
     /// downloads its metadata and its newest
     /// [`AggregatorOptions::recent_item_count`] items, but no blobs. Feeds are refreshed
     /// concurrently; each one waits at most [`AggregatorOptions::open_timeout`] to open,
-    /// [`AggregatorOptions::update_timeout`] to update and [`AggregatorOptions::request_timeout`]
+    /// [`AggregatorOptions::update_timeout`] to update and [`AggregatorOptions::refresh_read_timeout`]
     /// to read. Returns each feed's status afterwards, in the order they were followed.
     pub async fn refresh_all(&self) -> Vec<FeedStatus> {
         let statuses = self
@@ -346,7 +314,7 @@ impl Aggregator {
                 match self.open_feed(&feed_id, self.options.open_timeout).await {
                     Ok(peer) => {
                         self.update_feed(&feed_id, &peer).await;
-                        self.status_of_open_feed(feed_id, &peer, self.options.request_timeout)
+                        self.status_of_open_feed(feed_id, &peer, self.options.refresh_read_timeout)
                             .await
                     }
                     Err(e) => self.status_without_summary(feed_id, None, e.to_string()),
@@ -361,6 +329,15 @@ impl Aggregator {
         peer: &Peer,
         read_timeout: Duration,
     ) -> FeedStatus {
+        // An empty `feed` core has fetched nothing: every feed a writer has written to holds at
+        // least the Hyperbee header. Reading it would find an empty feed rather than wait.
+        if peer.feed().version() == 0 {
+            return self.status_without_summary(
+                feed_id,
+                Some(peer),
+                "nothing fetched yet: refresh to fetch the feed".to_string(),
+            );
+        }
         let read = tokio::time::timeout(
             read_timeout,
             status::read_feed_summary(peer, self.options.recent_item_count),

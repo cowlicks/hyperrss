@@ -27,7 +27,7 @@ export RUST_LOG=${LIVE_RUST_LOG:-warn}
 PROFILE_FLAG=$([ "$PROFILE" = release ] && echo --release)
 
 (cd "$HRSS" && cargo build -q --examples -p hyperrss -p hyperrss-import \
-  && cargo build -q $PROFILE_FLAG -p hyperrss-aggregator) || exit 1
+  && cargo build -q $PROFILE_FLAG -p hyperrss-aggregator-http) || exit 1
 
 rm -rf "$OUT"; mkdir -p "$OUT"
 PIDS=()

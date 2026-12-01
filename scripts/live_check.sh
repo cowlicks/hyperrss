@@ -18,8 +18,8 @@ HRSS=$(cd "$(dirname "$0")/.." && pwd)
 FEED_URL=${FEED_URL:-https://feed.skeptoid.com/}
 
 (cd "$HRSS" && cargo build -q --examples -p hyperrss -p hyperrss-import \
-  && cargo build -q -p hyperrss-aggregator \
-  && cargo build -q --release -p hyperrss-aggregator) || exit 1
+  && cargo build -q -p hyperrss-aggregator-http \
+  && cargo build -q --release -p hyperrss-aggregator-http) || exit 1
 
 rm -rf "$OUT"; mkdir -p "$OUT"
 PIDS=()

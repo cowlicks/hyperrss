@@ -1,7 +1,7 @@
 //! Follow hyperrss feeds and serve them as RSS on a local HTTP port.
 //!
 //! ```sh
-//! cargo run -p hyperrss-aggregator -- ./aggregator-store --follow <feed-id>
+//! cargo run -p hyperrss-aggregator-http -- ./aggregator-store --follow <feed-id>
 //! ```
 //!
 //! Then subscribe to the printed `http://.../rss.xml` URL in a podcast or feed app on the same
@@ -12,7 +12,8 @@
 use std::{error::Error, net::SocketAddr, sync::Arc};
 
 use hyperrss::{DhtConfig, Swarm};
-use hyperrss_aggregator::{Aggregator, AggregatorOptions, router};
+use hyperrss_aggregator::{Aggregator, AggregatorOptions};
+use hyperrss_aggregator_http::{ServeOptions, router};
 
 struct Args {
     storage_dir: String,
@@ -77,7 +78,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     println!();
 
-    axum::serve(listener, router(aggregator))
+    axum::serve(listener, router(aggregator, ServeOptions::default()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

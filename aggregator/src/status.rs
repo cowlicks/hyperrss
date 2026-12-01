@@ -35,9 +35,11 @@ pub struct FeedStatus {
 pub enum LastUpdate {
     /// Not tried since the aggregator was opened, so the feed shows what was held before.
     NotThisSession,
-    /// A peer was reached and had nothing newer.
+    /// A peer was reached and had nothing newer than the feed already knew. An open feed learns
+    /// new lengths in the background as peers announce them, so this can follow growth that
+    /// happened just before the update.
     UpToDate,
-    /// A peer was reached and the feed grew.
+    /// A peer was reached and the feed grew during the update.
     Grew,
     /// No peer answered in time, or the update failed.
     Failed {

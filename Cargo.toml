@@ -1,5 +1,5 @@
 [workspace]
-members = ["aggregator", "hyperrss", "import", "reader"]
+members = ["aggregator", "aggregator-http", "hyperrss", "import", "reader"]
 # What edition 2024 packages get by default; a virtual workspace has to say it explicitly.
 resolver = "3"
 

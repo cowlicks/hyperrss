@@ -7,9 +7,12 @@ A Cargo workspace. Each crate is a directory at the top level:
 - `import/` (`hyperrss-import`): mirrors an RSS or Atom feed into a hyperrss feed, downloading
   enclosures (podcast audio, video), images and media embedded in entries' HTML into the feed's
   blobs, and re-polls for new entries. Source URLs are not stored, since they can be private.
-- `aggregator/` (`hyperrss-aggregator`): follows hyperrss feeds and serves each as plain RSS on a
-  local HTTP port, streaming its files from the peer-to-peer network with HTTP Range support, so
-  existing podcast and feed apps can subscribe to them.
+- `aggregator/` (`hyperrss-aggregator`): the library for applications that follow many feeds:
+  follow and unfollow, list feeds with their status, refresh them, render one as RSS. No HTTP.
+- `aggregator-http/` (`hyperrss-aggregator-http`): serves an aggregator's feeds over HTTP, as plain
+  RSS for existing podcast and feed apps (streaming files from the peer-to-peer network with HTTP
+  Range support) and through a JSON API to follow, unfollow, list and refresh. Its binary is the
+  standalone `hyperrss-aggregator`.
 - `reader/` (`hyperrss-reader`): a minimal RSS reader for testing. Shows one feed, fetched over
   HTTP like any RSS client, in the browser. Works on any feed, including the aggregator's.
 
@@ -56,7 +59,7 @@ It imports the newest 5 entries (`--max-new-items`), re-polls every 10 minutes
 To listen in an existing podcast or feed app, run the aggregator, following the feed id:
 
 ```sh
-cargo run -p hyperrss-aggregator -- ./aggregator-store --follow <feed-id> --bootstrap 127.0.0.1:PORT
+cargo run -p hyperrss-aggregator-http -- ./aggregator-store --follow <feed-id> --bootstrap 127.0.0.1:PORT
 ```
 
 It prints an `http://127.0.0.1:8080/feeds/<feed-id>/rss.xml` URL to subscribe to (`--listen`

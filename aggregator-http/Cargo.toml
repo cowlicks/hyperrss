@@ -1,0 +1,30 @@
+[package]
+name = "hyperrss-aggregator-http"
+version = "0.1.0"
+edition = "2024"
+description = "Serve hyperrss-aggregator's feeds over HTTP: plain RSS for podcast apps, and a JSON API"
+license = "MIT OR Apache-2.0"
+
+# The standalone aggregator: follow feeds and serve them on a local port.
+[[bin]]
+name = "hyperrss-aggregator"
+path = "src/main.rs"
+
+[dependencies]
+hyperrss = { path = "../hyperrss" }
+hyperrss-aggregator = { path = "../aggregator" }
+axum = "0.8"
+futures-lite = "2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# For the RSS kinds' types the tests write feeds with.
+hyperrss-import = { path = "../import" }
+corestore = { path = "../../store" }
+hyperdht = { path = "../../swarm/hdht" }
+reqwest = { version = "0.12", default-features = false }
+serde_json = "1"
+tempfile = "3.10.0"
