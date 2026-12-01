@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its `Kind`, which decides the shape of its data.
 - `KeyedBlobs::get_range` and `range_stream`.
 - `Peer::update`.
+- `BlobKey`: a blob's key, the SHA-256 of its bytes, written in JSON as a blob reference
+  (`hyperrss-blob:<sha256>`). `BlobEntry`, the value stored under it, with the blob's content type.
 
 ### Changed
 
@@ -23,12 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Feed order no longer breaks at 1,000,000 items.
 - `Feed::append` writes the item before its order entry, so a crash can't leave a feed that fails
   to read.
+- `KeyedBlobs` is content-addressed: `put(blob, content_type)` stores a blob under its `BlobKey`
+  unless it is already there, and never rebinds a key. `get_entry` replaces `get_id`, and caches
+  what it finds. The stored format changed, so existing feeds can't be read.
 
 ### Removed
 
 - `RssItem`, `ParsedFeed` and `NewItem`, and the `Peer` methods built on them (`get_missing`,
   `add_new_items`, `update_metadata`, `update_feed`). Deciding what is new in a source belongs to
   importers.
+- `KeyedBlobs::maybe_put` (`put` now behaves like it), `get_id` and `get_keys_and_blobs`.
 
 <!-- next-url -->
 [Unreleased]: https://github.com/cowlicks/hyperrss/compare/v0.1.0...HEAD

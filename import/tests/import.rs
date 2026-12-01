@@ -14,7 +14,7 @@ use axum::{
 };
 use corestore::Corestore;
 use futures_lite::StreamExt;
-use hyperrss::{FeedItem, Kind, Metadata, Peer};
+use hyperrss::{BlobKey, FeedItem, Kind, Metadata, Peer};
 use hyperrss_import::{
     ImportError, ImportOptions, RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND,
     RSS_ITEM_KIND_VERSION, RssFeedMetadata, RssImporter, RssItemData, RssItemMetadata,
@@ -38,6 +38,10 @@ struct FixtureEntry {
     duration: Option<&'static str>,
     /// File name of a `<media:content type="image/png">` served under `/files/`.
     media_content_image: Option<&'static str>,
+    /// HTML for `<description>`, in place of `about {title}`. `{base}` becomes the server's URL.
+    description_html: Option<&'static str>,
+    /// HTML for `<content:encoded>`. `{base}` becomes the server's URL.
+    content_html: Option<&'static str>,
 }
 
 fn entry(guid: &'static str, day: u32, enclosure: Option<&'static str>) -> FixtureEntry {
@@ -49,6 +53,8 @@ fn entry(guid: &'static str, day: u32, enclosure: Option<&'static str>) -> Fixtu
         image: None,
         duration: None,
         media_content_image: None,
+        description_html: None,
+        content_html: None,
     }
 }
 
@@ -153,11 +159,22 @@ async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoRespo
                 .duration
                 .map(|duration| format!("<itunes:duration>{duration}</itunes:duration>"))
                 .unwrap_or_default();
+            let description = match entry.description_html {
+                Some(html) => format!("<![CDATA[{}]]>", html.replace("{base}", &base_url)),
+                None => format!("about {}", entry.title),
+            };
+            let content = entry
+                .content_html
+                .map(|html| {
+                    let html = html.replace("{base}", &base_url);
+                    format!("<content:encoded><![CDATA[{html}]]></content:encoded>")
+                })
+                .unwrap_or_default();
             format!(
                 "<item><guid>{}</guid><title>{}</title><link>{base_url}/{}</link>\
-                 <description>about {}</description>\
+                 <description>{description}</description>{content}\
                  <pubDate>{:02} Jan 2025 00:00:00 GMT</pubDate>{media_content_image}{enclosure}{image}{duration}</item>",
-                entry.guid, entry.title, entry.guid, entry.title, entry.day
+                entry.guid, entry.title, entry.guid, entry.day
             )
         })
         .collect();
@@ -174,7 +191,8 @@ async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoRespo
     let xml = format!(
         r#"<?xml version="1.0"?><rss version="2.0"
         xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
-        xmlns:media="http://search.yahoo.com/mrss/"><channel>
+        xmlns:media="http://search.yahoo.com/mrss/"
+        xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
         <title>Fixture podcast</title><link>{base_url}</link><description>For tests</description>
         {feed_image}{feed_rss_image}{items}</channel></rss>"#
     );
@@ -189,6 +207,8 @@ async fn serve_file(
     *state.file_requests.entry(name.clone()).or_default() += 1;
     let content_type = if name.ends_with(".png") {
         "image/png"
+    } else if name.ends_with(".mp4") {
+        "video/mp4"
     } else {
         "application/octet-stream"
     };
@@ -220,6 +240,18 @@ async fn imported_items(peer: &Peer) -> Vec<(String, RssItemData)> {
         items.push((metadata.title.unwrap(), data));
     }
     items
+}
+
+/// The bytes stored under `blob_key`, and the content type they were stored with.
+async fn stored_file(peer: &Peer, blob_key: &BlobKey) -> (Vec<u8>, Option<String>) {
+    let entry = peer
+        .keyed_blobs()
+        .get_entry(blob_key)
+        .await
+        .unwrap()
+        .expect("the file was stored");
+    let bytes = peer.keyed_blobs().get(blob_key).await.unwrap().unwrap();
+    (bytes, entry.content_type)
 }
 
 async fn imported_titles(peer: &Peer) -> Vec<String> {
@@ -254,26 +286,57 @@ async fn a_first_import_appends_entries_oldest_first_with_their_enclosures() -> 
     let (_, one) = &items[0];
     assert_eq!(one.source_id, "one");
     assert_eq!(one.summary.as_deref(), Some("about one"));
-    let [enclosure] = &one.enclosures[..] else {
-        panic!("expected one enclosure, got {:?}", one.enclosures);
-    };
-    assert_eq!(enclosure.content_type.as_deref(), Some("audio/mpeg"));
-    assert_eq!(enclosure.byte_length, 17);
+    assert_eq!(one.enclosures, [BlobKey::of_blob(b"episode one audio")]);
+    // The type the feed declared, not the server's application/octet-stream.
     assert_eq!(
-        enclosure.original_url,
-        format!("{}/files/one.mp3", server.base_url)
+        stored_file(&peer, &one.enclosures[0]).await,
+        (
+            b"episode one audio".to_vec(),
+            Some("audio/mpeg".to_string())
+        )
     );
-    let stored = peer
-        .keyed_blobs()
-        .get(enclosure.blob_key.as_bytes())
-        .await?;
-    assert_eq!(stored.as_deref(), Some(&b"episode one audio"[..]));
 
     let metadata = peer.feed().metadata().await?.expect("metadata was set");
     assert_eq!(metadata.kind.name, RSS_FEED_KIND);
     let metadata: RssFeedMetadata = serde_json::from_value(metadata.data)?;
     assert_eq!(metadata.title.as_deref(), Some("Fixture podcast"));
-    assert_eq!(metadata.source_url, server.feed_url());
+    Ok(())
+}
+
+/// The source feed's URL and the URLs files came from can be private (a paid podcast's carry a
+/// subscriber's token), and the feed is replicated to everyone, so neither is stored.
+#[tokio::test]
+async fn neither_the_source_url_nor_file_urls_are_stored() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("one.mp3", b"episode one audio");
+    server.add_file("art.png", b"artwork");
+    server.set_feed_image(Some("art.png"));
+    server.set_entries(&[FixtureEntry {
+        image: Some("art.png"),
+        description_html: Some(r#"<img src="{base}/files/art.png">"#),
+        ..entry("one", 1, Some("one.mp3"))
+    }]);
+    let peer = writer_peer().await;
+    RssImporter::open(&peer, server.feed_url(), ImportOptions::default())
+        .await?
+        .import_once()
+        .await?;
+
+    let metadata = peer.feed().metadata().await?.expect("metadata was set");
+    let item = Box::pin(peer.feed().newest_first().await?)
+        .next()
+        .await
+        .expect("one item")?;
+    let reference = BlobKey::of_blob(b"artwork").to_reference();
+    assert_eq!(metadata.data["image"], reference.as_str());
+    assert_eq!(item.data["image"], reference.as_str());
+    assert_eq!(
+        item.data["enclosures"],
+        json!([BlobKey::of_blob(b"episode one audio").to_reference()])
+    );
+    let stored = format!("{} {}", metadata.data, item.data);
+    assert!(!stored.contains("/files/"), "{stored}");
+    assert!(!stored.contains("feed.xml"), "{stored}");
     Ok(())
 }
 
@@ -429,10 +492,7 @@ async fn the_same_enclosure_in_two_entries_is_stored_once() -> TestResult {
     importer.import_once().await?;
 
     let items = imported_items(&peer).await;
-    assert_eq!(
-        items[0].1.enclosures[0].blob_key,
-        items[1].1.enclosures[0].blob_key
-    );
+    assert_eq!(items[0].1.enclosures, items[1].1.enclosures);
     assert_eq!(peer.keyed_blobs().get_keys().await?.len(), 1);
     Ok(())
 }
@@ -572,13 +632,10 @@ async fn podcast_artwork_and_episode_images_and_durations_are_stored() -> TestRe
         .await
         .image
         .expect("the artwork was stored");
-    assert_eq!(artwork.content_type.as_deref(), Some("image/png"));
     assert_eq!(
-        artwork.original_url,
-        format!("{}/files/artwork.png", server.base_url)
+        stored_file(&peer, &artwork).await,
+        (b"podcast artwork".to_vec(), Some("image/png".to_string()))
     );
-    let stored = peer.keyed_blobs().get(artwork.blob_key.as_bytes()).await?;
-    assert_eq!(stored.as_deref(), Some(&b"podcast artwork"[..]));
 
     let items = imported_items(&peer).await;
     let (_, one) = &items[0];
@@ -586,14 +643,17 @@ async fn podcast_artwork_and_episode_images_and_durations_are_stored() -> TestRe
     // MM:SS, as Skeptoid writes it, without an iTunes title: both needed the patched feed-rs.
     assert_eq!(items[1].1.duration_seconds, Some(16 * 60 + 11));
     let image = one.image.as_ref().expect("the episode image was stored");
-    assert_eq!(image.content_type.as_deref(), Some("image/png"));
-    let stored = peer.keyed_blobs().get(image.blob_key.as_bytes()).await?;
-    assert_eq!(stored.as_deref(), Some(&b"episode artwork"[..]));
+    assert_eq!(
+        stored_file(&peer, image).await,
+        (b"episode artwork".to_vec(), Some("image/png".to_string()))
+    );
     Ok(())
 }
 
+/// Without source URLs stored, the importer cannot tell that the artwork is unchanged, so it
+/// downloads it on every pass. The feed changes only when the artwork's bytes do.
 #[tokio::test]
-async fn the_artwork_is_downloaded_again_only_when_its_url_changes() -> TestResult {
+async fn the_artwork_is_downloaded_each_pass_and_replaced_when_it_changes() -> TestResult {
     let server = FixtureServer::start().await;
     server.add_file("artwork.png", b"podcast artwork");
     server.add_file("new-artwork.png", b"new podcast artwork");
@@ -606,7 +666,7 @@ async fn the_artwork_is_downloaded_again_only_when_its_url_changes() -> TestResu
     importer.import_once().await?;
     let report = importer.import_once().await?;
     assert!(!report.metadata_updated);
-    assert_eq!(server.file_requests("artwork.png"), 1);
+    assert_eq!(server.file_requests("artwork.png"), 2);
 
     server.set_feed_image(Some("new-artwork.png"));
     let report = importer.import_once().await?;
@@ -615,8 +675,33 @@ async fn the_artwork_is_downloaded_again_only_when_its_url_changes() -> TestResu
         .await
         .image
         .expect("the artwork was stored");
-    let stored = peer.keyed_blobs().get(artwork.blob_key.as_bytes()).await?;
-    assert_eq!(stored.as_deref(), Some(&b"new podcast artwork"[..]));
+    assert_eq!(artwork, BlobKey::of_blob(b"new podcast artwork"));
+    Ok(())
+}
+
+/// Many podcasts give every episode the feed's artwork as its image.
+#[tokio::test]
+async fn a_url_is_downloaded_once_per_pass() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("artwork.png", b"podcast artwork");
+    server.set_feed_image(Some("artwork.png"));
+    let with_artwork = |guid, day| FixtureEntry {
+        image: Some("artwork.png"),
+        description_html: Some(r#"<img src="files/artwork.png">"#),
+        ..entry(guid, day, None)
+    };
+    server.set_entries(&[with_artwork("one", 1), with_artwork("two", 2)]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    importer.import_once().await?;
+
+    assert_eq!(server.file_requests("artwork.png"), 1);
+    let artwork = BlobKey::of_blob(b"podcast artwork");
+    for (_, item) in imported_items(&peer).await {
+        assert_eq!(item.image.as_ref(), Some(&artwork));
+    }
     Ok(())
 }
 
@@ -670,10 +755,7 @@ async fn the_itunes_artwork_is_stored_rather_than_a_small_rss_image() -> TestRes
         .await
         .image
         .expect("the artwork was stored");
-    assert_eq!(
-        artwork.original_url,
-        format!("{}/files/artwork.png", server.base_url)
-    );
+    assert_eq!(artwork, BlobKey::of_blob(b"square podcast artwork"));
     assert_eq!(server.file_requests("logo.png"), 0);
     Ok(())
 }
@@ -707,23 +789,74 @@ async fn a_media_content_image_is_the_items_image_and_its_failure_does_not_block
     assert_eq!(report.appended.len(), 2);
     let items = imported_items(&peer).await;
     let (_, one) = &items[0];
-    let enclosure_urls: Vec<&str> = one
-        .enclosures
-        .iter()
-        .map(|enclosure| enclosure.original_url.as_str())
-        .collect();
-    assert_eq!(
-        enclosure_urls,
-        [format!("{}/files/one.mp3", server.base_url)]
-    );
-    let image = one
-        .image
-        .as_ref()
-        .expect("the featured image is the item's image");
-    let stored = peer.keyed_blobs().get(image.blob_key.as_bytes()).await?;
-    assert_eq!(stored.as_deref(), Some(&b"featured image"[..]));
+    assert_eq!(one.enclosures, [BlobKey::of_blob(b"episode one audio")]);
+    assert_eq!(one.image, Some(BlobKey::of_blob(b"featured image")));
     let (_, two) = &items[1];
     assert_eq!(two.image, None);
     assert!(two.enclosures.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_embedded_in_an_items_html_is_stored_and_referred_to_by_blob_reference() -> TestResult
+{
+    let server = FixtureServer::start().await;
+    server.add_file("photo.png", b"photo");
+    server.add_file("photo-2x.png", b"photo at 2x");
+    server.add_file("clip.mp4", b"video clip");
+    server.add_file("poster.png", b"video poster");
+    server.add_file("dead.png", b"never served");
+    server.set_failing("dead.png", true);
+    server.set_entries(&[FixtureEntry {
+        // Relative and absolute URLs, an entity in a URL, a srcset, and things that are not media.
+        description_html: Some(
+            r#"<p>Look: <img src="files/photo.png?size=1&amp;crop=no" srcset="{base}/files/photo.png 1x, files/photo-2x.png 2x"></p>
+<img src="{base}/files/dead.png"><a href="{base}/files/clip.mp4">clip</a>
+<img src="data:image/png;base64,AAAA"><iframe src="https://example.com/embed"></iframe>"#,
+        ),
+        content_html: Some(r#"<video src="files/clip.mp4" poster="files/poster.png"></video>"#),
+        ..entry("one", 1, None)
+    }]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.appended.len(), 1);
+    let reference = |bytes: &[u8]| BlobKey::of_blob(bytes).to_reference();
+    let base = &server.base_url;
+    let (_, one) = &imported_items(&peer).await[0];
+    assert_eq!(
+        one.summary.as_deref(),
+        Some(
+            format!(
+                r#"<p>Look: <img src="{}" srcset="{} 1x, {} 2x"></p>
+<img src="{base}/files/dead.png"><a href="{base}/files/clip.mp4">clip</a>
+<img src="data:image/png;base64,AAAA"><iframe src="https://example.com/embed"></iframe>"#,
+                reference(b"photo"),
+                reference(b"photo"),
+                reference(b"photo at 2x"),
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        one.content.as_deref(),
+        Some(
+            format!(
+                r#"<video src="{}" poster="{}"></video>"#,
+                reference(b"video clip"),
+                reference(b"video poster"),
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        stored_file(&peer, &BlobKey::of_blob(b"video clip")).await,
+        (b"video clip".to_vec(), Some("video/mp4".to_string()))
+    );
+    // The query string differs, but the server ignores it, and the bytes are the same.
+    assert_eq!(server.file_requests("photo.png"), 2);
     Ok(())
 }

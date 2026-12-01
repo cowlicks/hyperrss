@@ -6,11 +6,11 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use corestore::Corestore;
 use futures_lite::StreamExt;
 use hyperdht::adht::Dht;
-use hyperrss::{DhtConfig, DiscoveryOptions, FeedItem, Kind, Metadata, Peer, Swarm};
+use hyperrss::{BlobKey, DhtConfig, DiscoveryOptions, FeedItem, Kind, Metadata, Peer, Swarm};
 use hyperrss_aggregator::{Aggregator, AggregatorOptions, router};
 use hyperrss_import::{
     RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
-    RssItemData, RssItemMetadata, StoredFile,
+    RssItemData, RssItemMetadata,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -40,7 +40,8 @@ fn patterned_bytes(length: usize) -> Vec<u8> {
     (0..length).map(|index| (index % 251) as u8).collect()
 }
 
-/// A writer announcing an RSS feed with one episode whose enclosure is [`ENCLOSURE_BYTES`] long.
+/// A writer announcing an RSS feed with one episode whose enclosure is [`ENCLOSURE_BYTES`] long,
+/// and whose summary embeds the episode's image.
 async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
     let writer = Peer::writer_with_swarm(
         &Corestore::new_mem().await,
@@ -49,17 +50,21 @@ async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
         DiscoveryOptions::default(),
     )
     .await?;
+    let put = async |bytes: &[u8], content_type| -> Result<BlobKey> {
+        Ok(writer
+            .keyed_blobs()
+            .put(bytes, Some(content_type))
+            .await?
+            .blob_key)
+    };
+    let artwork = put(ARTWORK_BYTES, "image/png").await?;
+    let episode_image = put(EPISODE_IMAGE_BYTES, "image/jpeg").await?;
+    let audio = put(&patterned_bytes(ENCLOSURE_BYTES), "audio/mpeg").await?;
     let feed_metadata = RssFeedMetadata {
         title: Some("A test podcast".to_string()),
         description: Some("Episodes for tests".to_string()),
         link: Some("https://example.com".to_string()),
-        source_url: "https://example.com/feed.xml".to_string(),
-        image: Some(StoredFile {
-            blob_key: "podcast-artwork".to_string(),
-            content_type: Some("image/png".to_string()),
-            byte_length: ARTWORK_BYTES.len() as u64,
-            original_url: "https://example.com/artwork.png".to_string(),
-        }),
+        image: Some(artwork),
     };
     writer
         .feed()
@@ -68,18 +73,6 @@ async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
             serde_json::to_value(&feed_metadata)?,
         ))
         .await?;
-    writer
-        .keyed_blobs()
-        .put(b"podcast-artwork", ARTWORK_BYTES)
-        .await?;
-    writer
-        .keyed_blobs()
-        .put(b"episode-1-image", EPISODE_IMAGE_BYTES)
-        .await?;
-    writer
-        .keyed_blobs()
-        .put(b"episode-1-audio", &patterned_bytes(ENCLOSURE_BYTES))
-        .await?;
     let metadata = RssItemMetadata {
         title: Some("Episode 1".to_string()),
         published: Some("2025-01-02T03:04:05+00:00".to_string()),
@@ -87,20 +80,13 @@ async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
     let data = RssItemData {
         source_id: "episode-1".to_string(),
         link: Some("https://example.com/1".to_string()),
-        summary: Some("The first one".to_string()),
+        summary: Some(format!(
+            r#"The first one <img src="{}">"#,
+            episode_image.to_reference()
+        )),
         content: None,
-        enclosures: vec![StoredFile {
-            blob_key: "episode-1-audio".to_string(),
-            content_type: Some("audio/mpeg".to_string()),
-            byte_length: ENCLOSURE_BYTES as u64,
-            original_url: "https://example.com/1.mp3".to_string(),
-        }],
-        image: Some(StoredFile {
-            blob_key: "episode-1-image".to_string(),
-            content_type: Some("image/jpeg".to_string()),
-            byte_length: EPISODE_IMAGE_BYTES.len() as u64,
-            original_url: "https://example.com/1.jpg".to_string(),
-        }),
+        enclosures: vec![audio],
+        image: Some(episode_image),
         duration_seconds: Some(1234),
     };
     writer
@@ -216,22 +202,33 @@ async fn a_followed_feed_is_served_as_rss_with_playable_enclosures() -> Result<(
         .skip(1)
         .map(|after| &after[..after.find('"').expect("the attribute is closed")])
         .collect();
-    let item_key = enclosure
-        .split("/items/")
-        .nth(1)
-        .and_then(|after| after.split('/').next())
-        .expect("the enclosure URL names its item");
-    let episode_image = format!("{feed_base}/items/{item_key}/image");
-    assert_eq!(image_urls, [format!("{feed_base}/image"), episode_image]);
+    let artwork_url = format!("{feed_base}/blobs/{}", BlobKey::of_blob(ARTWORK_BYTES));
+    let episode_image_url = format!(
+        "{feed_base}/blobs/{}",
+        BlobKey::of_blob(EPISODE_IMAGE_BYTES)
+    );
+    assert_eq!(image_urls, [&artwork_url, &episode_image_url]);
     for (url, content_type, bytes) in [
-        (image_urls[0], "image/png", ARTWORK_BYTES),
-        (image_urls[1], "image/jpeg", EPISODE_IMAGE_BYTES),
+        (&artwork_url, "image/png", ARTWORK_BYTES),
+        (&episode_image_url, "image/jpeg", EPISODE_IMAGE_BYTES),
     ] {
         let image = http.get(url).send().await?;
         assert_eq!(image.status(), 200, "{url}");
         assert_eq!(image.headers()["content-type"], content_type);
         assert_eq!(image.bytes().await?, bytes);
     }
+    // The summary's embedded image points at the same URL, escaped as RSS text.
+    assert!(
+        rss.contains(&format!(
+            "<description>The first one &lt;img src=&quot;{episode_image_url}&quot;&gt;</description>"
+        )),
+        "{rss}"
+    );
+
+    let missing = format!("{feed_base}/blobs/{}", BlobKey::of_blob(b"not stored"));
+    assert_eq!(http.get(&missing).send().await?.status(), 404);
+    let not_a_key = format!("{feed_base}/blobs/not-a-blob-key");
+    assert_eq!(http.get(&not_a_key).send().await?.status(), 400);
 
     let index = http.get(format!("{origin}/")).send().await?.text().await?;
     assert!(index.contains(&rss_url), "{index}");

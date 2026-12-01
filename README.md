@@ -5,9 +5,10 @@ A Cargo workspace. Each crate is a directory at the top level:
 - `hyperrss/`: the library. A feed is 4 Hypercores (`keys`, `feed`, `blob_keys`, `blobs`) in one
   `Corestore`, with `Peer` to read, write and replicate it, and DHT discovery through `hyperswarm`.
 - `import/` (`hyperrss-import`): mirrors an RSS or Atom feed into a hyperrss feed, downloading
-  enclosures (podcast audio, video) into the feed's blobs, and re-polls for new entries.
+  enclosures (podcast audio, video), images and media embedded in entries' HTML into the feed's
+  blobs, and re-polls for new entries. Source URLs are not stored, since they can be private.
 - `aggregator/` (`hyperrss-aggregator`): follows hyperrss feeds and serves each as plain RSS on a
-  local HTTP port, streaming enclosures from the peer-to-peer network with HTTP Range support, so
+  local HTTP port, streaming its files from the peer-to-peer network with HTTP Range support, so
   existing podcast and feed apps can subscribe to them.
 - `reader/` (`hyperrss-reader`): a minimal RSS reader for testing. Shows one feed, fetched over
   HTTP like any RSS client, in the browser. Works on any feed, including the aggregator's.

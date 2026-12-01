@@ -1,8 +1,15 @@
 //! Port of [`KeyedBlobs`] from `js/hyper-rss/peer/src/blobs.js`.
 //!
-//! Pairs a `blob_keys` [`Hyperbee`] (an index mapping an application key to a [`PutBlob`] id) with
-//! a `blobs` [`Hyperblobs`] (the raw, block-chunked byte storage the id points into). `blob_keys`
-//! never holds blob bytes, only the id needed to locate them in `blobs`.
+//! Pairs a `blob_keys` [`Hyperbee`] (an index mapping a [`BlobKey`] to a [`BlobEntry`]: the
+//! [`PutBlob`] id and the content type) with a `blobs` [`Hyperblobs`] (the raw, block-chunked byte
+//! storage the id points into). `blob_keys` never holds blob bytes, only what is needed to locate
+//! and serve them.
+//!
+//! Unlike JS, keys are not chosen by the caller: a blob's key is the SHA-256 of its bytes, and a key
+//! once written is never bound to anything else (`SCHEMA.md`, layer 3). That is what lets
+//! [`KeyedBlobs::get_entry`] cache what it reads for good.
+
+use std::{collections::HashMap, sync::Mutex};
 
 use futures_lite::{Stream, StreamExt};
 use hyperbee::{Hyperbee, HyperbeeError, traverse::TraverseConfig};
@@ -13,7 +20,10 @@ use hypercore::{
     Hypercore, HypercoreError,
     replication::{Download, UpdateOptions},
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::BlobKey;
 
 /// Errors produced by [`KeyedBlobs`].
 #[derive(Error, Debug)]
@@ -28,20 +38,48 @@ pub enum KeyedBlobsError {
     /// An error building [`Hyperblobs`].
     #[error("error building hyperblobs: {0}")]
     HyperblobsBuilder(#[from] HyperblobsBuilderError),
-    /// A stored blob id failed to decode as JSON.
-    #[error("error decoding blob id for key {0:?}: {1}")]
-    Decode(Vec<u8>, serde_json::Error),
-    /// A key in `blob_keys` had no associated blob id.
-    #[error("key {0:?} has no associated blob id")]
-    MissingBlobId(Vec<u8>),
+    /// A stored [`BlobEntry`] failed to decode as JSON.
+    #[error("error decoding the blob entry for key {0}: {1}")]
+    Decode(BlobKey, serde_json::Error),
+    /// A key in `blob_keys` had no value.
+    #[error("key {0} has no blob entry")]
+    MissingBlobEntry(BlobKey),
+    /// A key in `blob_keys` is not a [`BlobKey`], so another writer broke the schema.
+    #[error("key {0:?} in blob_keys is not a blob key")]
+    InvalidStoredKey(Vec<u8>),
 }
 
-/// A content-addressed, keyed blob store built on one `blob_keys` [`Hyperbee`] and one `blobs`
+/// The value stored under a [`BlobKey`] in `blob_keys`: where the blob is in `blobs`, and what type
+/// of file it is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobEntry {
+    /// Where the blob's bytes are in `blobs`. Its `byte_length` is the blob's size. Stored in
+    /// `PutBlob`'s own camelCase serialization, matching JS Hyperblobs: the one exception to
+    /// snake_case in hrss's schema.
+    pub id: PutBlob,
+    /// The blob's MIME type, as whoever stored it first was told. `None` if they were not told.
+    pub content_type: Option<String>,
+}
+
+/// What [`KeyedBlobs::put`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobPutOutcome {
+    /// The blob's key.
+    pub blob_key: BlobKey,
+    /// `false` if the store already held these bytes, in which case nothing was written and the
+    /// content type it was stored with first is kept.
+    pub newly_stored: bool,
+}
+
+/// A content-addressed blob store built on one `blob_keys` [`Hyperbee`] and one `blobs`
 /// [`Hyperblobs`]. See the [module docs](self) for the storage layout.
 #[derive(Debug)]
 pub struct KeyedBlobs {
     keys: Hyperbee,
     blobs: Hyperblobs,
+    /// Every entry [`KeyedBlobs::get_entry`] has found. Never invalidated, since a key is never
+    /// rebound. Unbounded: an entry is about a hundred bytes and a feed has hundreds of blobs.
+    entry_cache: Mutex<HashMap<BlobKey, BlobEntry>>,
 }
 
 impl KeyedBlobs {
@@ -52,7 +90,11 @@ impl KeyedBlobs {
     ) -> Result<Self, KeyedBlobsError> {
         let keys = Hyperbee::from_hypercore(blob_keys)?;
         let blobs = HyperblobsBuilder::default().core(blobs).build()?;
-        Ok(Self { keys, blobs })
+        Ok(Self {
+            keys,
+            blobs,
+            entry_cache: Mutex::default(),
+        })
     }
 
     /// Fetch the newest state of the `blob_keys` and `blobs` Hypercores from connected peers,
@@ -76,54 +118,79 @@ impl KeyedBlobs {
         ]
     }
 
-    fn decode_id(key: &[u8], value: Option<Vec<u8>>) -> Result<PutBlob, KeyedBlobsError> {
-        let bytes = value.ok_or_else(|| KeyedBlobsError::MissingBlobId(key.to_vec()))?;
-        serde_json::from_slice(&bytes).map_err(|e| KeyedBlobsError::Decode(key.to_vec(), e))
+    fn decode_entry(key: &BlobKey, value: Option<Vec<u8>>) -> Result<BlobEntry, KeyedBlobsError> {
+        let bytes = value.ok_or_else(|| KeyedBlobsError::MissingBlobEntry(key.clone()))?;
+        serde_json::from_slice(&bytes).map_err(|e| KeyedBlobsError::Decode(key.clone(), e))
     }
 
-    /// Store `blob` under `key`, unconditionally. Returns the id used to fetch it again.
-    pub async fn put(&self, key: &[u8], blob: &[u8]) -> Result<PutBlob, KeyedBlobsError> {
-        let id = self.blobs.put(blob, &PutOptions::default()).await?;
-        // `PutBlob`'s own serialization, camelCase to match JS Hyperblobs: the one exception to
-        // snake_case in hrss's schema (`SCHEMA.md`, layer 3).
-        let id_bytes = serde_json::to_vec(&id).expect("PutBlob always serializes");
-        self.keys.put(key, Some(&id_bytes)).await?;
-        Ok(id)
-    }
-
-    /// Store `blob` under `key` only if `key` isn't already present. Returns `None` if `key` was
-    /// already present.
-    pub async fn maybe_put(
+    /// Store `blob` under its [`BlobKey`] with its `content_type`, unless the store already holds
+    /// these bytes. The first content type a blob is stored with is the one it keeps.
+    pub async fn put(
         &self,
-        key: &[u8],
         blob: &[u8],
-    ) -> Result<Option<PutBlob>, KeyedBlobsError> {
-        if self.keys.get(key).await?.is_some() {
+        content_type: Option<&str>,
+    ) -> Result<BlobPutOutcome, KeyedBlobsError> {
+        let blob_key = BlobKey::of_blob(blob);
+        if self.keys.get(blob_key.as_str().as_bytes()).await?.is_some() {
+            return Ok(BlobPutOutcome {
+                blob_key,
+                newly_stored: false,
+            });
+        }
+        let entry = BlobEntry {
+            id: self.blobs.put(blob, &PutOptions::default()).await?,
+            content_type: content_type.map(ToString::to_string),
+        };
+        let entry_bytes = serde_json::to_vec(&entry).expect("a BlobEntry always serializes");
+        self.keys
+            .put(blob_key.as_str().as_bytes(), Some(&entry_bytes))
+            .await?;
+        Ok(BlobPutOutcome {
+            blob_key,
+            newly_stored: true,
+        })
+    }
+
+    /// Get the entry stored under `blob_key`, without fetching the blob's bytes. Cached once found,
+    /// so only the first lookup of a key may wait for `blob_keys` blocks from peers.
+    pub async fn get_entry(
+        &self,
+        blob_key: &BlobKey,
+    ) -> Result<Option<BlobEntry>, KeyedBlobsError> {
+        if let Some(entry) = self.lock_entry_cache().get(blob_key) {
+            return Ok(Some(entry.clone()));
+        }
+        let Some((_, value)) = self.keys.get(blob_key.as_str().as_bytes()).await? else {
+            // Not cached: the key may be written, or replicated to us, later.
             return Ok(None);
-        }
-        Ok(Some(self.put(key, blob).await?))
+        };
+        let entry = Self::decode_entry(blob_key, value)?;
+        self.lock_entry_cache()
+            .insert(blob_key.clone(), entry.clone());
+        Ok(Some(entry))
     }
 
-    /// Get the id stored under `key`, without fetching the blob's bytes.
-    pub async fn get_id(&self, key: &[u8]) -> Result<Option<PutBlob>, KeyedBlobsError> {
-        match self.keys.get(key).await? {
-            None => Ok(None),
-            Some((_, value)) => Some(Self::decode_id(key, value)).transpose(),
-        }
+    fn lock_entry_cache(&self) -> std::sync::MutexGuard<'_, HashMap<BlobKey, BlobEntry>> {
+        // The cache holds only finished entries, so one left by a panicking thread is still valid.
+        self.entry_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Get the blob stored under `key`.
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, KeyedBlobsError> {
-        match self.get_id(key).await? {
+    /// Get the blob stored under `blob_key`.
+    pub async fn get(&self, blob_key: &BlobKey) -> Result<Option<Vec<u8>>, KeyedBlobsError> {
+        match self.get_entry(blob_key).await? {
             None => Ok(None),
-            Some(id) => Ok(Some(self.blobs.get(&id, &GetOptions::default()).await?)),
+            Some(entry) => Ok(Some(
+                self.blobs.get(&entry.id, &GetOptions::default()).await?,
+            )),
         }
     }
 
     /// Get the bytes of the blob `id` from `start` through `inclusive_end`, or to the end of the
     /// blob if `inclusive_end` is `None` (JS: `getRange`). Takes an id rather than a key, as JS
     /// does, so a caller serving many ranges of one blob looks it up once with
-    /// [`KeyedBlobs::get_id`].
+    /// [`KeyedBlobs::get_entry`].
     ///
     /// The range is clamped to the blob, so one running past its end returns fewer bytes, or none.
     /// Unlike JS, it never reads on into the next blob. An inverted range returns no bytes.
@@ -178,30 +245,23 @@ impl KeyedBlobs {
     /// Stream all keys in `blob_keys`, in ascending key order.
     pub async fn key_stream<'a>(
         &self,
-    ) -> Result<impl Stream<Item = Result<Vec<u8>, KeyedBlobsError>> + 'a, KeyedBlobsError> {
+    ) -> Result<impl Stream<Item = Result<BlobKey, KeyedBlobsError>> + 'a, KeyedBlobsError> {
         let stream = self.keys.traverse(TraverseConfig::default()).await?;
-        Ok(stream.map(|kv| Ok(kv?.key)))
+        Ok(stream.map(|kv| {
+            let key = kv?.key;
+            std::str::from_utf8(&key)
+                .ok()
+                .and_then(|hex| hex.parse().ok())
+                .ok_or(KeyedBlobsError::InvalidStoredKey(key))
+        }))
     }
 
     /// Collect all keys in `blob_keys`, in ascending key order.
-    pub async fn get_keys(&self) -> Result<Vec<Vec<u8>>, KeyedBlobsError> {
+    pub async fn get_keys(&self) -> Result<Vec<BlobKey>, KeyedBlobsError> {
         let mut stream = Box::pin(self.key_stream().await?);
         let mut out = vec![];
         while let Some(key) = stream.next().await {
             out.push(key?);
-        }
-        Ok(out)
-    }
-
-    /// Collect every `(key, blob)` pair in the store, in ascending key order.
-    pub async fn get_keys_and_blobs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KeyedBlobsError> {
-        let mut stream = Box::pin(self.keys.traverse(TraverseConfig::default()).await?);
-        let mut out = vec![];
-        while let Some(kv) = stream.next().await {
-            let kv = kv?;
-            let id = Self::decode_id(&kv.key, kv.value)?;
-            let blob = self.blobs.get(&id, &GetOptions::default()).await?;
-            out.push((kv.key, blob));
         }
         Ok(out)
     }
@@ -259,7 +319,7 @@ mod test {
     async fn a_range_can_cross_a_block_boundary() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
         let blob = patterned_bytes(TWO_AND_A_HALF_BLOCKS);
-        let id = keyed_blobs.put(b"key", &blob).await?;
+        let id = put_for_id(&keyed_blobs, &blob).await?;
 
         let start = BLOCK_SIZE - 10;
         let inclusive_end = BLOCK_SIZE + 9;
@@ -275,7 +335,7 @@ mod test {
     async fn the_end_of_a_range_is_inclusive() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
         let blob = patterned_bytes(100);
-        let id = keyed_blobs.put(b"key", &blob).await?;
+        let id = put_for_id(&keyed_blobs, &blob).await?;
 
         assert_eq!(
             read_range_both_ways(&keyed_blobs, &id, 5, Some(5)).await?,
@@ -288,7 +348,7 @@ mod test {
     async fn a_range_with_no_end_reads_to_the_end_of_the_blob() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
         let blob = patterned_bytes(TWO_AND_A_HALF_BLOCKS);
-        let id = keyed_blobs.put(b"key", &blob).await?;
+        let id = put_for_id(&keyed_blobs, &blob).await?;
 
         let start = BLOCK_SIZE + 1;
         assert_eq!(
@@ -302,8 +362,8 @@ mod test {
     async fn a_range_past_the_end_stops_at_its_own_blob() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
         let blob = patterned_bytes(100);
-        let id = keyed_blobs.put(b"first", &blob).await?;
-        keyed_blobs.put(b"second", &[255; 100]).await?;
+        let id = put_for_id(&keyed_blobs, &blob).await?;
+        keyed_blobs.put(&[255; 100], None).await?;
 
         assert_eq!(
             read_range_both_ways(&keyed_blobs, &id, 10, Some(1_000)).await?,
@@ -315,9 +375,9 @@ mod test {
     #[tokio::test]
     async fn a_range_is_relative_to_its_own_blob() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
-        keyed_blobs.put(b"first", &[255; 100]).await?;
+        keyed_blobs.put(&[255; 100], None).await?;
         let blob = patterned_bytes(100);
-        let id = keyed_blobs.put(b"second", &blob).await?;
+        let id = put_for_id(&keyed_blobs, &blob).await?;
 
         assert_eq!(
             read_range_both_ways(&keyed_blobs, &id, 10, Some(19)).await?,
@@ -329,7 +389,7 @@ mod test {
     #[tokio::test]
     async fn an_inverted_range_returns_no_bytes() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
-        let id = keyed_blobs.put(b"key", &patterned_bytes(100)).await?;
+        let id = put_for_id(&keyed_blobs, &patterned_bytes(100)).await?;
 
         assert!(
             read_range_both_ways(&keyed_blobs, &id, 10, Some(5))
@@ -353,7 +413,7 @@ mod test {
     #[tokio::test]
     async fn a_range_read_of_a_missing_block_honors_the_timeout() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
-        let id = keyed_blobs.put(b"key", &patterned_bytes(10)).await?;
+        let id = put_for_id(&keyed_blobs, &patterned_bytes(10)).await?;
         let missing = id_past_the_end(&id);
         let with_timeout = || hypercore::GetOptions::with_timeout(Duration::from_millis(50));
         let is_timeout = |result: &Result<Vec<u8>, KeyedBlobsError>| {
@@ -387,7 +447,7 @@ mod test {
     async fn a_range_read_without_waiting_fails_on_a_missing_block() -> Result<(), KeyedBlobsError>
     {
         let keyed_blobs = new_keyed_blobs().await;
-        let id = keyed_blobs.put(b"key", &patterned_bytes(10)).await?;
+        let id = put_for_id(&keyed_blobs, &patterned_bytes(10)).await?;
         let result = keyed_blobs
             .get_range(
                 &id_past_the_end(&id),
@@ -413,9 +473,7 @@ mod test {
     #[tokio::test]
     async fn range_stream_yields_one_chunk_per_block() -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
-        let id = keyed_blobs
-            .put(b"key", &patterned_bytes(TWO_AND_A_HALF_BLOCKS))
-            .await?;
+        let id = put_for_id(&keyed_blobs, &patterned_bytes(TWO_AND_A_HALF_BLOCKS)).await?;
 
         let chunk_lengths: Vec<usize> =
             stream_chunks(&keyed_blobs, &id, 10, Some((2 * BLOCK_SIZE + 9) as u64))
@@ -432,15 +490,16 @@ mod test {
     async fn a_reader_gets_a_range_over_replication() -> Result<(), Box<dyn std::error::Error>> {
         let writer = unconnected_writer().await?;
         let blob = patterned_bytes(TWO_AND_A_HALF_BLOCKS);
-        writer.keyed_blobs().put(b"key", &blob).await?;
+        let blob_key = writer.keyed_blobs().put(&blob, None).await?.blob_key;
 
         let reader = connect_a_reader(&writer).await?;
         reader.update(update_options_with_timeout()).await?;
         let id = reader
             .keyed_blobs()
-            .get_id(b"key")
+            .get_entry(&blob_key)
             .await?
-            .expect("the writer stored this key before the reader connected");
+            .expect("the writer stored this key before the reader connected")
+            .id;
 
         let start = BLOCK_SIZE - 10;
         let bytes = read_range_both_ways(reader.keyed_blobs(), &id, start as u64, None).await?;
@@ -487,13 +546,19 @@ mod test {
 
     /// This is the stored format (`SCHEMA.md`, layer 3), so changing it breaks every existing feed.
     #[tokio::test]
-    async fn a_blob_id_is_stored_as_putblobs_camel_case_json() -> Result<(), KeyedBlobsError> {
+    async fn a_blob_is_stored_under_its_sha256_with_its_id_and_content_type()
+    -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
-        let id = keyed_blobs.put(b"key", b"some bytes").await?;
+        let outcome = keyed_blobs.put(b"some bytes", Some("text/plain")).await?;
+        let id = keyed_blobs
+            .get_entry(&outcome.blob_key)
+            .await?
+            .expect("just put")
+            .id;
 
         let (_, stored) = keyed_blobs
             .keys
-            .get(b"key")
+            .get(BlobKey::of_blob(b"some bytes").as_str().as_bytes())
             .await?
             .expect("the key was put");
         let stored: serde_json::Value =
@@ -502,13 +567,25 @@ mod test {
         assert_eq!(
             stored,
             serde_json::json!({
-                "byteOffset": id.byte_offset,
-                "blockOffset": id.block_offset,
-                "blockLength": id.block_length,
-                "byteLength": 10,
+                "id": {
+                    "byteOffset": id.byte_offset,
+                    "blockOffset": id.block_offset,
+                    "blockLength": id.block_length,
+                    "byteLength": 10,
+                },
+                "content_type": "text/plain",
             })
         );
         Ok(())
+    }
+
+    async fn put_for_id(keyed_blobs: &KeyedBlobs, blob: &[u8]) -> Result<PutBlob, KeyedBlobsError> {
+        let outcome = keyed_blobs.put(blob, None).await?;
+        Ok(keyed_blobs
+            .get_entry(&outcome.blob_key)
+            .await?
+            .expect("just put")
+            .id)
     }
 
     async fn new_keyed_blobs() -> KeyedBlobs {
@@ -523,53 +600,60 @@ mod test {
         KeyedBlobs::from_hypercores(blob_keys, blobs).unwrap()
     }
 
-    const TEST_KEY: &[u8] = b"foobar";
     const TEST_BLOB: &[u8] = b"Mello wort?";
 
     /// Port of the JS test "KeyedBlobs.get" from `js/hyper-rss/peer/src/test.js`.
     #[tokio::test]
     async fn get_returns_a_put_blob() {
         let kb = new_keyed_blobs().await;
-        kb.put(TEST_KEY, TEST_BLOB).await.unwrap();
+        let outcome = kb.put(TEST_BLOB, None).await.unwrap();
 
-        let gotten = kb.get(TEST_KEY).await.unwrap();
+        assert_eq!(outcome.blob_key, BlobKey::of_blob(TEST_BLOB));
+        assert!(outcome.newly_stored);
+        let gotten = kb.get(&outcome.blob_key).await.unwrap();
         assert_eq!(gotten.as_deref(), Some(TEST_BLOB));
     }
 
     #[tokio::test]
     async fn get_on_missing_key_is_none() {
         let kb = new_keyed_blobs().await;
-        assert!(kb.get(b"missing").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn maybe_put_does_not_overwrite_an_existing_key() {
-        let kb = new_keyed_blobs().await;
-
-        let first_id = kb.maybe_put(TEST_KEY, TEST_BLOB).await.unwrap();
-        assert!(first_id.is_some());
-
-        let second = kb.maybe_put(TEST_KEY, b"different data").await.unwrap();
-        assert!(second.is_none());
-        assert_eq!(kb.get(TEST_KEY).await.unwrap().as_deref(), Some(TEST_BLOB));
-    }
-
-    #[tokio::test]
-    async fn get_keys_and_blobs_collects_everything_stored() {
-        let kb = new_keyed_blobs().await;
-        kb.put(b"a", b"one").await.unwrap();
-        kb.put(b"b", b"two").await.unwrap();
-
-        let keys = kb.get_keys().await.unwrap();
-        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec()]);
-
-        let keys_and_blobs = kb.get_keys_and_blobs().await.unwrap();
-        assert_eq!(
-            keys_and_blobs,
-            vec![
-                (b"a".to_vec(), b"one".to_vec()),
-                (b"b".to_vec(), b"two".to_vec())
-            ]
+        assert!(
+            kb.get(&BlobKey::of_blob(b"missing"))
+                .await
+                .unwrap()
+                .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn the_same_bytes_are_stored_once_with_their_first_content_type() {
+        let kb = new_keyed_blobs().await;
+
+        let first = kb.put(TEST_BLOB, Some("text/plain")).await.unwrap();
+        let second = kb
+            .put(TEST_BLOB, Some("application/octet-stream"))
+            .await
+            .unwrap();
+
+        assert!(first.newly_stored);
+        assert!(!second.newly_stored);
+        assert_eq!(first.blob_key, second.blob_key);
+        assert_eq!(
+            kb.get_keys().await.unwrap(),
+            std::slice::from_ref(&first.blob_key)
+        );
+        let entry = kb.get_entry(&first.blob_key).await.unwrap().unwrap();
+        assert_eq!(entry.content_type.as_deref(), Some("text/plain"));
+    }
+
+    #[tokio::test]
+    async fn get_keys_lists_every_blob_key_in_order() {
+        let kb = new_keyed_blobs().await;
+        let one = kb.put(b"one", None).await.unwrap().blob_key;
+        let two = kb.put(b"two", None).await.unwrap().blob_key;
+
+        let mut expected = vec![one, two];
+        expected.sort();
+        assert_eq!(kb.get_keys().await.unwrap(), expected);
     }
 }

@@ -11,33 +11,28 @@ use axum::{
     routing::get,
 };
 use futures_lite::StreamExt;
-use hyperrss::{FeedItem, GetOptions, ItemKey, Peer};
+use hyperrss::{BlobKey, FeedItem, GetOptions, Peer};
 use hyperrss_import::{
     RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
-    RssItemData, RssItemMetadata, StoredFile,
+    RssItemData, RssItemMetadata,
 };
 use tracing::warn;
 
 use crate::{
     Aggregator, AggregatorError,
     range::{RequestedRange, requested_range},
-    rss::{RenderItem, render_rss},
+    rss::{RenderEnclosure, RenderItem, render_rss},
 };
 
-/// How much of an enclosure is read from the blob store per chunk of a response.
-const ENCLOSURE_CHUNK_BYTES: u64 = 256 * 1024;
+/// How much of a blob is read from the blob store per chunk of a response.
+const BLOB_CHUNK_BYTES: u64 = 256 * 1024;
 
 /// The aggregator's routes. Serve them with `axum::serve`.
 pub fn router(aggregator: Arc<Aggregator>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/feeds/{feed_id}/rss.xml", get(feed_rss))
-        .route(
-            "/feeds/{feed_id}/items/{item_key}/enclosures/{index}",
-            get(enclosure),
-        )
-        .route("/feeds/{feed_id}/image", get(feed_image))
-        .route("/feeds/{feed_id}/items/{item_key}/image", get(item_image))
+        .route("/feeds/{feed_id}/blobs/{blob_key}", get(blob))
         .with_state(aggregator)
 }
 
@@ -146,11 +141,44 @@ async fn rss_document(peer: &Peer, feed_url: &str, item_limit: usize) -> Result<
         };
         let item = item.map_err(|e| internal("could not read the feed", e))?;
         // Other item kinds are left out: the schema leaves them to each client.
-        if let Some(render_item) = rss_item(item) {
-            items.push(render_item);
-        }
+        let Some((metadata, data)) = rss_item(item) else {
+            continue;
+        };
+        let first_enclosure = match data.enclosures.first() {
+            Some(blob_key) => render_enclosure(peer, blob_key).await?,
+            None => None,
+        };
+        items.push(RenderItem {
+            metadata,
+            data,
+            first_enclosure,
+        });
     }
-    Ok(render_rss(feed_url, &feed_metadata, &items))
+    render_rss(feed_url, &feed_metadata, &items)
+        .map_err(|e| internal("could not rewrite an item's HTML", e))
+}
+
+/// The enclosure `blob_key` as RSS needs it, with its size and type from `blob_keys` (cached by
+/// [`KeyedBlobs`](hyperrss::KeyedBlobs), so only a feed's first render looks each one up). `None`
+/// if `blob_keys` does not have it, which a correct writer never causes.
+async fn render_enclosure(
+    peer: &Peer,
+    blob_key: &BlobKey,
+) -> Result<Option<RenderEnclosure>, HttpError> {
+    let entry = peer
+        .keyed_blobs()
+        .get_entry(blob_key)
+        .await
+        .map_err(|e| internal("could not look up an enclosure", e))?;
+    let Some(entry) = entry else {
+        warn!(%blob_key, "leaving out an enclosure that is not in blob_keys");
+        return Ok(None);
+    };
+    Ok(Some(RenderEnclosure {
+        blob_key: blob_key.clone(),
+        byte_length: entry.id.byte_length,
+        content_type: entry.content_type,
+    }))
 }
 
 /// The feed's metadata, if it is a feed kind this version serves as RSS.
@@ -181,8 +209,8 @@ async fn rss_feed_metadata(peer: &Peer) -> Result<RssFeedMetadata, HttpError> {
     Ok(feed_metadata)
 }
 
-/// `item` as an RSS item to render, or `None` if it is not one this version can read.
-fn rss_item(item: FeedItem) -> Option<RenderItem> {
+/// `item`'s RSS metadata and data, or `None` if it is not an RSS item this version can read.
+fn rss_item(item: FeedItem) -> Option<(RssItemMetadata, RssItemData)> {
     let kind = &item.metadata.kind;
     if kind.name != RSS_ITEM_KIND || kind.version > RSS_ITEM_KIND_VERSION {
         return None;
@@ -191,11 +219,7 @@ fn rss_item(item: FeedItem) -> Option<RenderItem> {
     let decoded = serde_json::from_value::<RssItemMetadata>(item.metadata.data)
         .and_then(|metadata| Ok((metadata, serde_json::from_value::<RssItemData>(item.data)?)));
     match decoded {
-        Ok((metadata, data)) => Some(RenderItem {
-            key,
-            metadata,
-            data,
-        }),
+        Ok(decoded) => Some(decoded),
         Err(e) => {
             warn!(%key, error = %e, "leaving out an RSS item whose data could not be read");
             None
@@ -203,118 +227,35 @@ fn rss_item(item: FeedItem) -> Option<RenderItem> {
     }
 }
 
-fn parse_item_key(item_key: &str) -> Result<ItemKey, HttpError> {
-    item_key.parse().map_err(|e| {
-        HttpError(
-            StatusCode::BAD_REQUEST,
-            format!("{item_key:?} is not an item key: {e}"),
-        )
-    })
-}
-
-/// The RSS item `item_key` of `peer`'s feed, or `404` if it has none.
-async fn find_rss_item(peer: &Peer, item_key: ItemKey) -> Result<RenderItem, HttpError> {
-    let not_found = || HttpError(StatusCode::NOT_FOUND, "no such item".to_string());
-    let item = peer
-        .feed()
-        .get(item_key)
-        .await
-        .map_err(|e| internal("could not read the item", e))?
-        .ok_or_else(not_found)?;
-    rss_item(item).ok_or_else(not_found)
-}
-
-async fn enclosure(
+/// A blob of the feed, by its key, honouring a `Range` request. The key is the same wherever the
+/// blob is used, so each file has one URL, and what is at that URL never changes.
+async fn blob(
     State(aggregator): State<Arc<Aggregator>>,
-    Path((feed_id, item_key, index)): Path<(String, String, usize)>,
+    Path((feed_id, blob_key)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
+    let blob_key: BlobKey = blob_key
+        .parse()
+        .map_err(|e| HttpError(StatusCode::BAD_REQUEST, format!("{e}")))?;
     let peer = aggregator.feed(&feed_id).await?;
-    let item_key = parse_item_key(&item_key)?;
-    let enclosure = within(
-        aggregator.options().request_timeout,
-        "finding the enclosure",
-        async {
-            find_rss_item(&peer, item_key)
-                .await?
-                .data
-                .enclosures
-                .into_iter()
-                .nth(index)
-                .ok_or_else(|| HttpError(StatusCode::NOT_FOUND, "no such enclosure".to_string()))
-        },
-    )
-    .await?;
-    serve_stored_file(&aggregator, peer, enclosure, &headers).await
-}
-
-async fn feed_image(
-    State(aggregator): State<Arc<Aggregator>>,
-    Path(feed_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response, HttpError> {
-    let peer = aggregator.feed(&feed_id).await?;
-    let image = within(
-        aggregator.options().request_timeout,
-        "finding the feed's image",
-        async {
-            rss_feed_metadata(&peer).await?.image.ok_or_else(|| {
-                HttpError(StatusCode::NOT_FOUND, "the feed has no image".to_string())
-            })
-        },
-    )
-    .await?;
-    serve_stored_file(&aggregator, peer, image, &headers).await
-}
-
-async fn item_image(
-    State(aggregator): State<Arc<Aggregator>>,
-    Path((feed_id, item_key)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<Response, HttpError> {
-    let peer = aggregator.feed(&feed_id).await?;
-    let item_key = parse_item_key(&item_key)?;
-    let image = within(
-        aggregator.options().request_timeout,
-        "finding the item's image",
-        async {
-            find_rss_item(&peer, item_key)
-                .await?
-                .data
-                .image
-                .ok_or_else(|| {
-                    HttpError(StatusCode::NOT_FOUND, "the item has no image".to_string())
-                })
-        },
-    )
-    .await?;
-    serve_stored_file(&aggregator, peer, image, &headers).await
-}
-
-/// Respond with `file` from `peer`'s keyed blobs, honouring a `Range` request.
-async fn serve_stored_file(
-    aggregator: &Aggregator,
-    peer: Arc<Peer>,
-    file: StoredFile,
-    headers: &HeaderMap,
-) -> Result<Response, HttpError> {
     let options = aggregator.options();
-    let blob_id = within(options.request_timeout, "looking up the file", async {
+    let entry = within(options.request_timeout, "looking up the blob", async {
         peer.keyed_blobs()
-            .get_id(file.blob_key.as_bytes())
+            .get_entry(&blob_key)
             .await
-            .map_err(|e| internal("could not look up the file", e))?
+            .map_err(|e| internal("could not look up the blob", e))?
             .ok_or_else(|| {
                 HttpError(
                     StatusCode::NOT_FOUND,
-                    format!("blob {} is not in the store", file.blob_key),
+                    format!("blob {blob_key} is not in the store"),
                 )
             })
     })
     .await?;
 
+    let blob_id = entry.id;
     let length = blob_id.byte_length;
-    let content_type = file
+    let content_type = entry
         .content_type
         .as_deref()
         .and_then(|content_type| HeaderValue::from_str(content_type).ok())
@@ -337,7 +278,7 @@ async fn serve_stored_file(
         RequestedRange::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end),
     };
 
-    let body = Body::from_stream(enclosure_chunks(
+    let body = Body::from_stream(blob_chunks(
         peer,
         blob_id,
         start,
@@ -359,10 +300,10 @@ async fn serve_stored_file(
     Ok(response)
 }
 
-/// Bytes `start..=end` of a blob, read in chunks of [`ENCLOSURE_CHUNK_BYTES`] as the client
+/// Bytes `start..=end` of a blob, read in chunks of [`BLOB_CHUNK_BYTES`] as the client
 /// consumes them, each block waiting at most `block_timeout` for a peer. A failed read ends the
 /// stream with an error, which aborts the response.
-fn enclosure_chunks(
+fn blob_chunks(
     peer: Arc<Peer>,
     blob_id: hyperrss::PutBlob,
     start: u64,
@@ -373,7 +314,7 @@ fn enclosure_chunks(
         let (peer, blob_id) = (peer.clone(), blob_id.clone());
         async move {
             let chunk_start = next?;
-            let chunk_end = end.min(chunk_start + ENCLOSURE_CHUNK_BYTES - 1);
+            let chunk_end = end.min(chunk_start + BLOB_CHUNK_BYTES - 1);
             let read = peer
                 .keyed_blobs()
                 .get_range(
@@ -389,7 +330,7 @@ fn enclosure_chunks(
                     Some((Ok(Bytes::from(bytes)), next))
                 }
                 Err(e) => {
-                    warn!(error = %e, "enclosure read failed mid-response");
+                    warn!(error = %e, "blob read failed mid-response");
                     Some((Err(std::io::Error::other(e.to_string())), None))
                 }
             }

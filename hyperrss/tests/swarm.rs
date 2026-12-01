@@ -80,7 +80,7 @@ async fn a_reader_finds_a_writer_over_the_dht_given_only_its_feed_id() -> Result
     writer.feed().append(&item).await?;
     // More than one full block, which is a frame bigger than the framing's initial read buffer.
     let picture: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
-    writer.keyed_blobs().put(b"picture.png", &picture).await?;
+    let picture_key = writer.keyed_blobs().put(&picture, None).await?.blob_key;
 
     // Everything the reader is given, as a user would paste it.
     let feed_id = writer.feed_id();
@@ -110,11 +110,11 @@ async fn a_reader_finds_a_writer_over_the_dht_given_only_its_feed_id() -> Result
     })
     .await?;
     until("the blob to replicate", async || {
-        Ok(reader.keyed_blobs().get(b"picture.png").await?.is_some())
+        Ok(reader.keyed_blobs().get(&picture_key).await?.is_some())
     })
     .await?;
     assert_eq!(
-        reader.keyed_blobs().get(b"picture.png").await?.as_deref(),
+        reader.keyed_blobs().get(&picture_key).await?.as_deref(),
         Some(&picture[..])
     );
 

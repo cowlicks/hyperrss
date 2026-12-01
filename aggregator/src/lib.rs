@@ -2,15 +2,15 @@
 //! subscribe to them.
 //!
 //! An [`Aggregator`] follows any number of feeds over one [`Corestore`] and one swarm, and
-//! [`router`] serves each `hyperrss/rss-feed` feed as an RSS 2.0 document whose enclosure URLs
-//! point back at the aggregator, which streams them from the peer-to-peer network (with HTTP
-//! Range support, so players can seek):
+//! [`router`] serves each `hyperrss/rss-feed` feed as an RSS 2.0 document whose file URLs
+//! (enclosures, images, and media embedded in items' HTML) point back at the aggregator, which
+//! streams them from the peer-to-peer network (with HTTP Range support, so players can seek):
 //!
 //! - `GET /`: the followed feeds and their RSS URLs, as plain text.
 //! - `GET /feeds/{feed_id}/rss.xml`: a feed as RSS 2.0.
-//! - `GET /feeds/{feed_id}/items/{item_key}/enclosures/{index}`: an enclosure's bytes.
-//! - `GET /feeds/{feed_id}/image`: the feed's image (podcast artwork).
-//! - `GET /feeds/{feed_id}/items/{item_key}/image`: an item's own image.
+//! - `GET /feeds/{feed_id}/blobs/{blob_key}`: a file's bytes, by its blob key (its SHA-256). The
+//!   feed stores blob references, `hyperrss-blob:<blob_key>`, which the RSS document turns into
+//!   these URLs.
 //!
 //! This is the Rust counterpart of JS hyper-rss's aggregator, with standard RSS as its interface
 //! instead of JS's JSON-RPC and web UI. Only clients that fetch feeds on the same machine or

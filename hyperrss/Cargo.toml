@@ -14,6 +14,7 @@ data-encoding = "2.6.0"
 signature = "2.2.0"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
+sha2 = "0.10"
 
 [dependencies.hyperbee]
 path = "../../bee"

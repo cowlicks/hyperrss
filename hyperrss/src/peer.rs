@@ -554,10 +554,7 @@ pub(crate) mod test {
         writer.feed().append(&item_titled("first")).await?;
         writer.feed().append(&item_titled("second")).await?;
         // Four 64 KiB blocks.
-        writer
-            .keyed_blobs()
-            .put(b"episode.mp3", &[7u8; 200_000])
-            .await?;
+        writer.keyed_blobs().put(&[7u8; 200_000], None).await?;
 
         let seeder = connect_a_reader(&writer).await?;
         let seeding = seed.then(|| seeder.download_everything());
@@ -586,7 +583,10 @@ pub(crate) mod test {
         })
         .await?;
         let items = items_newest_first(listener.feed()).await?;
-        let blob = listener.keyed_blobs().get(b"episode.mp3").await?;
+        let blob = listener
+            .keyed_blobs()
+            .get(&crate::BlobKey::of_blob(&[7u8; 200_000]))
+            .await?;
         Ok((items, blob))
     }
 
@@ -654,17 +654,17 @@ pub(crate) mod test {
         let writer = unconnected_writer().await?;
         let item = item_titled("hello");
         writer.feed().append(&item).await?;
-        writer
-            .keyed_blobs()
-            .put(b"picture.png", b"not really a png")
-            .await?;
+        writer.keyed_blobs().put(b"not really a png", None).await?;
 
         let reader = connect_a_reader(&writer).await?;
         assert!(reader.update(update_options_with_timeout()).await?);
 
         assert!(reader.feed().has_key(item.key()).await?);
         assert_eq!(
-            reader.keyed_blobs().get(b"picture.png").await?,
+            reader
+                .keyed_blobs()
+                .get(&crate::BlobKey::of_blob(b"not really a png"))
+                .await?,
             Some(b"not really a png".to_vec())
         );
         Ok(())
@@ -704,10 +704,7 @@ pub(crate) mod test {
     #[tokio::test]
     async fn update_asks_the_keyed_blobs() -> Result<(), Box<dyn std::error::Error>> {
         let writer = unconnected_writer().await?;
-        writer
-            .keyed_blobs()
-            .put(b"picture.png", b"not really a png")
-            .await?;
+        writer.keyed_blobs().put(b"not really a png", None).await?;
 
         let reader = connect_a_reader(&writer).await?;
         assert!(reader.update(update_options_with_timeout()).await?);
@@ -856,17 +853,21 @@ pub(crate) mod test {
     async fn writer_and_reader_replicate_keyed_blobs() -> Result<(), Box<dyn std::error::Error>> {
         let (writer, reader) = connected_writer_and_reader().await?;
 
-        writer
-            .keyed_blobs()
-            .put(b"picture.png", b"not really a png")
-            .await?;
+        writer.keyed_blobs().put(b"not really a png", None).await?;
 
         wait_until("the writer's blob to replicate", async || {
-            Ok(reader.keyed_blobs().get(b"picture.png").await?.is_some())
+            Ok(reader
+                .keyed_blobs()
+                .get(&crate::BlobKey::of_blob(b"not really a png"))
+                .await?
+                .is_some())
         })
         .await?;
         assert_eq!(
-            reader.keyed_blobs().get(b"picture.png").await?,
+            reader
+                .keyed_blobs()
+                .get(&crate::BlobKey::of_blob(b"not really a png"))
+                .await?,
             Some(b"not really a png".to_vec())
         );
         Ok(())

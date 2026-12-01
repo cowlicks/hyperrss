@@ -136,23 +136,28 @@ an unlisted item rather than a dangling entry. An item key appears at most once 
 
 ### The `blob_keys` Hyperbee
 
-No namespaces. A key is any bytes chosen by the writer. Its value is the blob id of a blob in the
-`blobs` core, as JSON:
+No namespaces. A key is a **blob key**: the lowercase hex SHA-256 of the blob's bytes, as its 64
+ASCII characters. Its value says where the blob is in the `blobs` core and what type of file it is,
+as JSON:
 
 ```json
-{ "byteOffset": 0, "blockOffset": 0, "blockLength": 3, "byteLength": 131072 }
+{
+  "id": { "byteOffset": 0, "blockOffset": 0, "blockLength": 3, "byteLength": 131072 },
+  "content_type": "audio/mpeg"
+}
 ```
 
-`blockOffset` and `blockLength` say which blocks of `blobs` hold the blob, `byteLength` is its
-size, and `byteOffset` is the number of `blobs` bytes before it.
+- `id`: the blob id. `blockOffset` and `blockLength` say which blocks of `blobs` hold the blob,
+  `byteLength` is its size, and `byteOffset` is the number of `blobs` bytes before it.
+- `content_type`: string, optional. The blob's MIME type.
 
-This is the one place the schema's field names are not snake_case: the id is stored exactly as
+The blob id is the one place the schema's field names are not snake_case: it is stored exactly as
 the hyperblobs crate serializes its `PutBlob`, which uses JS Hyperblobs' camelCase field names.
-hrss stores it as is rather than converting it.
 
-A writer may rebind a key to a different blob (the Rust `KeyedBlobs::put` overwrites), which leaves
-the old blob's bytes in `blobs` but unreachable through that key. Writers that use a content hash
-as the key, like `hyperrss-import`, store the same bytes once and share them between items.
+**A key is never rebound.** Writers only add a key that is not there yet, so the same bytes are
+stored once, and whatever content type they were first stored with is the one they keep. Readers can
+therefore cache an entry for good once they have read it, and can check a blob's bytes against its
+key.
 
 ## Layer 4: feed model
 
@@ -232,6 +237,12 @@ with kinds it does not know:
 - `metadata.data.title`: a string, the human readable title of the feed or item.
 - Field names in a kind's data are snake_case, as in the rest of this schema.
 
+- A **blob reference** is the string `hyperrss-blob:` followed by a blob key (layer 3), such as
+  `hyperrss-blob:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`. Kinds refer to
+  blobs this way, both in fields and in place of URLs inside HTML, so a client can find every blob
+  an item uses without knowing its kind, and can tell a blob from a URL. A client that shows the
+  item over HTTP replaces each reference with a URL it serves the blob at.
+
 New shared conventions are added here.
 
 ## Layer 5: kinds
@@ -256,8 +267,7 @@ A feed mirrored from an RSS or Atom feed by `hyperrss-import`.
 | `title` | string, optional | the source feed's title (the `title` convention) |
 | `description` | string, optional | its description or subtitle |
 | `link` | string, optional | its website |
-| `source_url` | string | the URL it was imported from |
-| `image` | file object, optional | its image (podcast artwork), stored as a blob: its channel `<itunes:image>`, otherwise its RSS `<image>` or Atom logo |
+| `image` | blob reference, optional | its image (podcast artwork): its channel `<itunes:image>`, otherwise its RSS `<image>` or Atom logo |
 
 ### Item kinds
 
@@ -280,36 +290,35 @@ An entry imported from an RSS or Atom feed by `hyperrss-import`.
 |---|---|---|
 | `source_id` | string | identifies the source entry (below) |
 | `link` | string, optional | the entry's web page |
-| `summary` | string, optional | its summary or description, usually HTML |
-| `content` | string, optional | its full content, usually HTML |
-| `enclosures` | array of file objects | its enclosures, in the order the source lists them |
-| `image` | file object, optional | its own image: a podcast episode's `<itunes:image>` or `<media:thumbnail>`, otherwise its first image in `<media:content>` |
+| `summary` | string, optional | its summary or description, usually HTML, with embedded media as blob references (below) |
+| `content` | string, optional | its full content, usually HTML, likewise |
+| `enclosures` | array of blob references | its enclosures, in the order the source lists them |
+| `image` | blob reference, optional | its own image: a podcast episode's `<itunes:image>` or `<media:thumbnail>`, otherwise its first image in `<media:content>` |
 | `duration_seconds` | integer, optional | how long its media plays, in whole seconds (`<itunes:duration>`) |
 
-A file object, for an enclosure or an image stored as a blob:
+**Embedded media.** In `summary` and `content`, each URL of embedded media is replaced by a blob
+reference to the stored file. Media URLs are the values of `<img src srcset>`, `<source src srcset>`,
+`<video src poster>`, `<audio src>` and `<track src>`, each `srcset` candidate on its own. Links
+(`<a href>`), embedded pages (`<iframe>`, `<embed>`, `<object>`) and CSS are left alone. So is a
+media URL whose file could not be downloaded, or that is not `http` or `https`. A client must only
+treat a blob reference as one in those same attributes: anywhere else it is text.
 
-| Field | Type | Meaning |
-|---|---|---|
-| `blob_key` | string | its key in `blob_keys`, as UTF-8 bytes |
-| `content_type` | string, optional | its MIME type: for an enclosure as the source feed declared it, for an image as the server that sent it declared it |
-| `byte_length` | integer | its size in bytes, as downloaded |
-| `original_url` | string | where it was downloaded from |
-
-`hyperrss-import` uses the lowercase hex SHA-256 of a file's bytes as its blob key, so the
-same file in two entries is stored once. Readers must not rely on that: a blob key is just a key.
+**No source URLs.** Neither the URL the feed was imported from nor the URLs its files were
+downloaded from are stored. They can be private (a paid podcast's feed and file URLs often carry a
+subscriber's token), and a feed is replicated to everyone. `link` and `source_id` are kept: an
+entry's web page and id are what any reader of the source feed sees. For an entry without an id,
+`source_id` hashes URLs, as below, but a hash does not reveal them.
 
 `source_id` is the entry's RSS `guid` or Atom `id`. For an entry without one, it is the lowercase
 hex SHA-256 of length-prefixed parts: of the entry's link and title, failing that of the feed URL
 and the entry's title, failing that of its summary, content, published date and enclosure URLs.
 Importers use it to tell which entries are already in the feed. Other readers can ignore it.
 
-Images inside `summary` and `content` still point at their original URLs. Storing them as blobs is
-planned.
-
 ## Differences from JS hyper-rss
 
-Layers 1 and 2 match JS hyper-rss, and so do the blob ids in layer 3's `blob_keys` Hyperbee. The
-rest of layer 3 does not. The `keys` entry has JS's structure but a snake_case field name
+Layers 1 and 2 match JS hyper-rss. Layer 3 does not. Its `blob_keys` values were JS's blob ids
+until 2026-12-01, and now hold the blob id inside an object with the content type; JS keyed blobs
+by `<sha256>.<extension>`, where the key is now the bare hash. The `keys` entry has JS's structure but a snake_case field name
 (`blob_keys`, where JS writes `blobKeys`), chosen on 2026-11-27 to follow the schema's convention.
 And the `feed` Hyperbee differs entirely: JS stored `rss-parser`'s item objects keyed by `guid`, with
 zero-padded decimal order keys and one metadata entry per RSS field. That compatibility was dropped
@@ -318,6 +327,14 @@ on purpose on 2026-11-07, in favour of layers 4 and 5, which are not tied to RSS
 ## Changes
 
 Each entry names the layers it touches.
+
+- 2026-12-01 (layers 3 to 5): files are referred to by content. Layer 3: a blob key is the hex
+  SHA-256 of the blob, never rebound, and its value is `{ id, content_type }` rather than the bare
+  blob id. Layer 4: the blob reference convention, `hyperrss-blob:<blob key>`. Layer 5:
+  `hyperrss/rss-feed` loses `source_url`, file objects are replaced by blob references (their
+  `content_type` and `byte_length` move to layer 3, and `original_url` is dropped), and media in an
+  item's HTML is stored and referred to by blob reference. Both kinds stay at version 1, since
+  nothing is released, but feeds written before this cannot be read and must be imported again.
 
 - 2026-11-30 (layer 5): `hyperrss/rss-feed` gains an optional `image`, and `hyperrss/rss-item`
   an optional `image` and `duration_seconds`. Both kinds stay at version 1: the fields are
