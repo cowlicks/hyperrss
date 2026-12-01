@@ -6,11 +6,40 @@
 //! (enclosures, images, and media embedded in items' HTML) point back at the aggregator, which
 //! streams them from the peer-to-peer network (with HTTP Range support, so players can seek):
 //!
-//! - `GET /`: the followed feeds and their RSS URLs, as plain text.
+//! - `GET /`: the followed feeds and their RSS URLs, as plain text. Only in [`router`].
 //! - `GET /feeds/{feed_id}/rss.xml`: a feed as RSS 2.0.
 //! - `GET /feeds/{feed_id}/blobs/{blob_key}`: a file's bytes, by its blob key (its SHA-256). The
 //!   feed stores blob references, `hyperrss-blob:<blob_key>`, which the RSS document turns into
 //!   these URLs.
+//!
+//! And a JSON API for an application managing the followed feeds:
+//!
+//! - `GET /api/feeds`: every followed feed's [`FeedStatus`] ([`Aggregator::feed_statuses`]), plus
+//!   `rss_url` and `image_url`. Reads only what is held; updates nothing.
+//! - `POST /api/feeds` with `{"feed_id": "..."}`: follow a feed ([`Aggregator::follow`]). `201` if
+//!   newly followed, `200` if already, `400` if not a feed id. Body: `{"newly_followed": bool}`.
+//! - `DELETE /api/feeds/{feed_id}`: unfollow a feed ([`Aggregator::unfollow`]). `204`, or `404` if
+//!   not followed.
+//! - `POST /api/refresh`: update every followed feed and read its newest items
+//!   ([`Aggregator::refresh_all`]), then the same body as `GET /api/feeds`. Takes up to about
+//!   [`AggregatorOptions::open_timeout`] plus the update and read timeouts.
+//!
+//! The JSON API has no authentication: anyone who can reach the aggregator can follow and
+//! unfollow. Keep it on a loopback address (the binary's default) unless that is acceptable.
+//!
+//! # Embedding
+//!
+//! The [`Aggregator`] is a library first, for applications that subscribe to feeds. Open one,
+//! [`follow`](Aggregator::follow) feeds, and call it directly, or merge [`feed_routes`] into the
+//! application's own HTTP server: it owns the paths under `/feeds/` and `/api/` and nothing else,
+//! so the application keeps `/` and everything outside those. [`router`] is the standalone
+//! binary's: [`feed_routes`] plus the index.
+//!
+//! Nothing happens on [`Aggregator::open`] beyond announcing the followed feeds on the DHT. A feed
+//! is opened on first use (a request for it, [`Aggregator::feed_statuses`] or
+//! [`Aggregator::refresh_all`]), and once open it seeds the blocks this aggregator holds. It never
+//! downloads blocks of its own accord: only what is read (an RSS request, a file served, a
+//! refresh's newest items) is fetched.
 //!
 //! This is the Rust counterpart of JS hyper-rss's aggregator, with standard RSS as its interface
 //! instead of JS's JSON-RPC and web UI. Only clients that fetch feeds on the same machine or
@@ -19,6 +48,7 @@
 mod http;
 mod range;
 mod rss;
+mod status;
 
 use std::{
     collections::HashMap,
@@ -36,7 +66,8 @@ use thiserror::Error;
 use tokio::{sync::OnceCell, task::JoinHandle};
 use tracing::{debug, info, warn};
 
-pub use http::router;
+pub use http::{feed_routes, router};
+pub use status::{FeedStatus, FeedSummary, ItemSummary, LastUpdate};
 
 /// File in the storage directory listing the followed feeds, as a JSON array of feed ids.
 const FOLLOWED_FEEDS_FILE: &str = "followed_feeds.json";
@@ -113,6 +144,13 @@ pub struct AggregatorOptions {
     pub block_timeout: Duration,
     /// The most items an RSS document holds, the newest ones. Defaults to 100.
     pub rss_item_limit: usize,
+    /// How long [`Aggregator::feed_statuses`] waits to open and read each feed. It reads what the
+    /// aggregator already holds, which is quick; a feed never fetched, or one whose newest blocks
+    /// a peer has announced but not yet sent, is reported as a problem instead of holding up the
+    /// list. Defaults to 2 seconds.
+    pub feed_status_timeout: Duration,
+    /// How many of each feed's newest items a [`FeedSummary`] lists. Defaults to 3.
+    pub recent_item_count: usize,
 }
 
 impl Default for AggregatorOptions {
@@ -124,6 +162,8 @@ impl Default for AggregatorOptions {
             request_timeout: Duration::from_secs(60),
             block_timeout: Duration::from_secs(60),
             rss_item_limit: 100,
+            feed_status_timeout: Duration::from_secs(2),
+            recent_item_count: 3,
         }
     }
 }
@@ -143,6 +183,9 @@ pub struct Aggregator {
     /// Each followed feed's reader, opened on first use. A cell per feed, so opening one slow
     /// feed does not hold up requests for the others.
     peers: Mutex<HashMap<String, Arc<OnceCell<Arc<Peer>>>>>,
+    /// How each feed's most recent update went. A feed with no entry is
+    /// [`LastUpdate::NotThisSession`].
+    last_updates: Mutex<HashMap<String, LastUpdate>>,
     lookup_refresher: JoinHandle<()>,
 }
 
@@ -190,6 +233,7 @@ impl Aggregator {
             options,
             followed,
             peers: Mutex::new(HashMap::new()),
+            last_updates: Mutex::new(HashMap::new()),
             lookup_refresher,
         })
     }
@@ -212,6 +256,32 @@ impl Aggregator {
         Ok(true)
     }
 
+    /// Stop following the feed with this id, forgetting it across restarts. Returns whether it
+    /// was followed.
+    ///
+    /// Known limits: the feed's blocks stay on disk; if it was opened, its cores keep replicating
+    /// until the aggregator is dropped (a [`Corestore`] cannot close a core); and leaving its DHT
+    /// topic stops looking it up but does not withdraw the announcement already made.
+    pub fn unfollow(&self, feed_id: &str) -> Result<bool, AggregatorError> {
+        let mut followed = lock(&self.followed);
+        let Some(position) = followed.iter().position(|(id, _)| id == feed_id) else {
+            return Ok(false);
+        };
+        let feed_ids: Vec<&str> = followed
+            .iter()
+            .filter(|(id, _)| id != feed_id)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        write_followed_feed_ids(&self.storage_dir.join(FOLLOWED_FEEDS_FILE), &feed_ids)?;
+        let (_, topic) = followed.remove(position);
+        drop(followed);
+        self.replication.swarm().leave(&topic);
+        lock(&self.peers).remove(feed_id);
+        lock(&self.last_updates).remove(feed_id);
+        info!(%feed_id, "unfollowed feed");
+        Ok(true)
+    }
+
     /// The ids of the followed feeds, in the order they were followed.
     pub fn followed_feed_ids(&self) -> Vec<String> {
         lock(&self.followed)
@@ -225,9 +295,127 @@ impl Aggregator {
         &self.options
     }
 
-    /// A reader for a followed feed, opening it first if this is its first use. Concurrent calls
-    /// for one feed share one attempt; a failed attempt is retried by the next call.
+    /// A reader for a followed feed, opening it first if this is its first use, and fetching its
+    /// newest state once per session (see [`Aggregator::update_feed`]). Concurrent calls for one
+    /// feed share one attempt; a failed attempt is retried by the next call.
     pub async fn feed(&self, feed_id: &str) -> Result<Arc<Peer>, AggregatorError> {
+        let peer = self.open_feed(feed_id, self.options.open_timeout).await?;
+        // A reader opened for the first time has empty cores until a peer tells it their length,
+        // and reading an empty feed finds nothing rather than waiting.
+        if self.last_update(feed_id) == LastUpdate::NotThisSession {
+            self.update_feed(feed_id, &peer).await;
+        }
+        Ok(peer)
+    }
+
+    /// The status of every followed feed, in the order they were followed, read from what the
+    /// aggregator holds: no feed is updated. Opens each feed, which starts seeding the blocks it
+    /// holds but downloads none of its own accord. Each feed is opened and read concurrently, for
+    /// at most [`AggregatorOptions::feed_status_timeout`].
+    pub async fn feed_statuses(&self) -> Vec<FeedStatus> {
+        let timeout = self.options.feed_status_timeout;
+        let statuses = self
+            .followed_feed_ids()
+            .into_iter()
+            .map(|feed_id| async move {
+                let opened = tokio::time::timeout(timeout, self.open_feed(&feed_id, timeout)).await;
+                match opened {
+                    Ok(Ok(peer)) => self.status_of_open_feed(feed_id, &peer, timeout).await,
+                    Ok(Err(e)) => self.status_without_summary(feed_id, None, e.to_string()),
+                    Err(_) => self.status_without_summary(
+                        feed_id,
+                        None,
+                        format!("could not open the feed within {timeout:?}"),
+                    ),
+                }
+            });
+        futures::future::join_all(statuses).await
+    }
+
+    /// Fetch every followed feed's newest state from its peers and read its summary, which
+    /// downloads its metadata and its newest
+    /// [`AggregatorOptions::recent_item_count`] items, but no blobs. Feeds are refreshed
+    /// concurrently; each one waits at most [`AggregatorOptions::open_timeout`] to open,
+    /// [`AggregatorOptions::update_timeout`] to update and [`AggregatorOptions::request_timeout`]
+    /// to read. Returns each feed's status afterwards, in the order they were followed.
+    pub async fn refresh_all(&self) -> Vec<FeedStatus> {
+        let statuses = self
+            .followed_feed_ids()
+            .into_iter()
+            .map(|feed_id| async move {
+                match self.open_feed(&feed_id, self.options.open_timeout).await {
+                    Ok(peer) => {
+                        self.update_feed(&feed_id, &peer).await;
+                        self.status_of_open_feed(feed_id, &peer, self.options.request_timeout)
+                            .await
+                    }
+                    Err(e) => self.status_without_summary(feed_id, None, e.to_string()),
+                }
+            });
+        futures::future::join_all(statuses).await
+    }
+
+    async fn status_of_open_feed(
+        &self,
+        feed_id: String,
+        peer: &Peer,
+        read_timeout: Duration,
+    ) -> FeedStatus {
+        let read = tokio::time::timeout(
+            read_timeout,
+            status::read_feed_summary(peer, self.options.recent_item_count),
+        )
+        .await;
+        let problem = match read {
+            Ok(Ok(summary)) => {
+                return FeedStatus {
+                    connected_peer_count: peer.connected_peer_count(),
+                    last_update: self.last_update(&feed_id),
+                    feed_id,
+                    summary: Some(summary),
+                    problem: None,
+                };
+            }
+            Ok(Err(e)) => format!("could not read the feed: {e}"),
+            Err(_) => format!(
+                "could not read the feed within {read_timeout:?}: its newest blocks are not held, \
+                 and no peer sent them"
+            ),
+        };
+        self.status_without_summary(feed_id, Some(peer), problem)
+    }
+
+    fn status_without_summary(
+        &self,
+        feed_id: String,
+        peer: Option<&Peer>,
+        problem: String,
+    ) -> FeedStatus {
+        FeedStatus {
+            connected_peer_count: peer.map_or(0, Peer::connected_peer_count),
+            last_update: self.last_update(&feed_id),
+            feed_id,
+            summary: None,
+            problem: Some(problem),
+        }
+    }
+
+    fn last_update(&self, feed_id: &str) -> LastUpdate {
+        lock(&self.last_updates)
+            .get(feed_id)
+            .cloned()
+            .unwrap_or(LastUpdate::NotThisSession)
+    }
+
+    /// A reader for a followed feed, opened from what is stored if it was fetched before, which
+    /// is quick, or else by finding a peer that has it, for at most `open_timeout`. Does not
+    /// update it. Concurrent calls for one feed share one attempt, and the first caller's
+    /// `open_timeout`; a failed attempt is retried by the next call.
+    async fn open_feed(
+        &self,
+        feed_id: &str,
+        open_timeout: Duration,
+    ) -> Result<Arc<Peer>, AggregatorError> {
         if !lock(&self.followed).iter().any(|(id, _)| id == feed_id) {
             return Err(AggregatorError::NotFollowed(feed_id.to_string()));
         }
@@ -239,19 +427,13 @@ impl Aggregator {
         let peer = cell
             .get_or_try_init(|| async {
                 debug!(%feed_id, "opening feed");
-                let peer = Peer::reader_on_store(
-                    &self.store,
-                    keys_core_public_key,
-                    Some(self.options.open_timeout),
-                )
-                .await
-                .map_err(|source| AggregatorError::OpenFeed {
-                    feed_id: feed_id.to_string(),
-                    source,
-                })?;
-                // A just-opened reader's cores are empty until a peer tells it their length, and
-                // reading an empty feed finds nothing rather than waiting.
-                self.update_feed(feed_id, &peer).await;
+                let peer =
+                    Peer::reader_on_store(&self.store, keys_core_public_key, Some(open_timeout))
+                        .await
+                        .map_err(|source| AggregatorError::OpenFeed {
+                            feed_id: feed_id.to_string(),
+                            source,
+                        })?;
                 Ok::<_, AggregatorError>(Arc::new(peer))
             })
             .await?;
@@ -259,17 +441,33 @@ impl Aggregator {
     }
 
     /// Fetch `peer`'s newest state from its peers, for at most
-    /// [`AggregatorOptions::update_timeout`]. A failure is logged, not returned: the aggregator
-    /// then serves what it already has, so an offline writer does not stop it serving the
-    /// episodes it holds.
+    /// [`AggregatorOptions::update_timeout`], recording how it went as the feed's
+    /// [`LastUpdate`]. A failure is logged, not returned: the aggregator then serves what it
+    /// already has, so an offline writer does not stop it serving the episodes it holds.
     pub async fn update_feed(&self, feed_id: &str, peer: &Peer) {
         let options = UpdateOptions {
             timeout: Some(self.options.update_timeout),
             ..UpdateOptions::default()
         };
-        match peer.update(options).await {
-            Ok(grew) => debug!(%feed_id, grew, "updated feed"),
-            Err(e) => warn!(%feed_id, error = %e, "could not update feed, serving what is held"),
+        let last_update = match peer.update(options).await {
+            Ok(grew) => {
+                debug!(%feed_id, grew, "updated feed");
+                if grew {
+                    LastUpdate::Grew
+                } else {
+                    LastUpdate::UpToDate
+                }
+            }
+            Err(e) => {
+                warn!(%feed_id, error = %e, "could not update feed, serving what is held");
+                LastUpdate::Failed {
+                    error: e.to_string(),
+                }
+            }
+        };
+        // Not if it was unfollowed meanwhile, which would leave a stale entry behind.
+        if lock(&self.followed).iter().any(|(id, _)| id == feed_id) {
+            lock(&self.last_updates).insert(feed_id.to_string(), last_update);
         }
     }
 }

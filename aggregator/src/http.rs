@@ -3,12 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Json, Router,
     body::{Body, Bytes},
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{delete, get, post},
 };
 use futures_lite::StreamExt;
 use hyperrss::{BlobKey, FeedItem, GetOptions, Peer};
@@ -16,10 +16,11 @@ use hyperrss_import::{
     RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
     RssItemData, RssItemMetadata,
 };
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::{
-    Aggregator, AggregatorError,
+    Aggregator, AggregatorError, FeedStatus,
     range::{RequestedRange, requested_range},
     rss::{RenderEnclosure, RenderItem, render_rss},
 };
@@ -27,12 +28,25 @@ use crate::{
 /// How much of a blob is read from the blob store per chunk of a response.
 const BLOB_CHUNK_BYTES: u64 = 256 * 1024;
 
-/// The aggregator's routes. Serve them with `axum::serve`.
+/// The standalone aggregator's routes: [`feed_routes`], plus a plain-text index at `GET /`.
+/// Serve them with `axum::serve`.
 pub fn router(aggregator: Arc<Aggregator>) -> Router {
+    feed_routes(aggregator.clone())
+        .merge(Router::new().route("/", get(index)).with_state(aggregator))
+}
+
+/// Every route except the index, for an application that embeds an [`Aggregator`] and serves its
+/// own pages alongside: merge it into the application's [`Router`]. It uses only paths under
+/// `/feeds/` and `/api/`, which the application must leave to it. The URLs it hands out (in RSS
+/// documents and in the JSON API) are built from the request's `Host`, so they point back at
+/// whatever address the client used. See the [crate docs](crate) for each route.
+pub fn feed_routes(aggregator: Arc<Aggregator>) -> Router {
     Router::new()
-        .route("/", get(index))
         .route("/feeds/{feed_id}/rss.xml", get(feed_rss))
         .route("/feeds/{feed_id}/blobs/{blob_key}", get(blob))
+        .route("/api/feeds", get(api_feed_statuses).post(api_follow))
+        .route("/api/feeds/{feed_id}", delete(api_unfollow))
+        .route("/api/refresh", post(api_refresh))
         .with_state(aggregator)
 }
 
@@ -101,6 +115,103 @@ async fn index(State(aggregator): State<Arc<Aggregator>>, headers: HeaderMap) ->
         text.push_str(&format!("{origin}/feeds/{feed_id}/rss.xml\n"));
     }
     text
+}
+
+/// A [`FeedStatus`] in the JSON API, with the URLs a client needs.
+#[derive(Serialize)]
+struct FeedStatusResponse {
+    #[serde(flatten)]
+    status: FeedStatus,
+    /// The feed as RSS, served by this aggregator.
+    rss_url: String,
+    /// The feed's image, if its summary has one.
+    image_url: Option<String>,
+}
+
+fn feed_status_responses(
+    headers: &HeaderMap,
+    statuses: Vec<FeedStatus>,
+) -> Vec<FeedStatusResponse> {
+    let origin = origin(headers);
+    statuses
+        .into_iter()
+        .map(|status| {
+            let feed_base = format!("{origin}/feeds/{}", status.feed_id);
+            let image_url = status
+                .summary
+                .as_ref()
+                .and_then(|summary| summary.image.as_ref())
+                .map(|image| crate::rss::blob_url(&feed_base, image));
+            FeedStatusResponse {
+                rss_url: format!("{feed_base}/rss.xml"),
+                image_url,
+                status,
+            }
+        })
+        .collect()
+}
+
+/// `GET /api/feeds`: every followed feed's [`FeedStatus`], from what is held.
+async fn api_feed_statuses(
+    State(aggregator): State<Arc<Aggregator>>,
+    headers: HeaderMap,
+) -> Json<Vec<FeedStatusResponse>> {
+    Json(feed_status_responses(
+        &headers,
+        aggregator.feed_statuses().await,
+    ))
+}
+
+/// `POST /api/refresh`: every followed feed updated, then its [`FeedStatus`].
+async fn api_refresh(
+    State(aggregator): State<Arc<Aggregator>>,
+    headers: HeaderMap,
+) -> Json<Vec<FeedStatusResponse>> {
+    Json(feed_status_responses(
+        &headers,
+        aggregator.refresh_all().await,
+    ))
+}
+
+/// The body of `POST /api/feeds`.
+#[derive(Deserialize)]
+struct FollowRequest {
+    feed_id: String,
+}
+
+/// The response to `POST /api/feeds`.
+#[derive(Serialize)]
+struct FollowResponse {
+    /// `false` if it was already followed.
+    newly_followed: bool,
+}
+
+/// `POST /api/feeds` with `{"feed_id": ...}`: follow a feed. `201 Created` if newly followed,
+/// `200 OK` if it already was, `400 Bad Request` if the id is not a feed id.
+async fn api_follow(
+    State(aggregator): State<Arc<Aggregator>>,
+    Json(request): Json<FollowRequest>,
+) -> Result<Response, HttpError> {
+    let newly_followed = aggregator.follow(request.feed_id.trim())?;
+    let status = if newly_followed {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(FollowResponse { newly_followed })).into_response())
+}
+
+/// `DELETE /api/feeds/{feed_id}`: unfollow a feed. `204 No Content`, or `404 Not Found` if it was
+/// not followed.
+async fn api_unfollow(
+    State(aggregator): State<Arc<Aggregator>>,
+    Path(feed_id): Path<String>,
+) -> Result<StatusCode, HttpError> {
+    if aggregator.unfollow(&feed_id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AggregatorError::NotFollowed(feed_id).into())
+    }
 }
 
 async fn feed_rss(

@@ -7,7 +7,7 @@ use corestore::Corestore;
 use futures_lite::StreamExt;
 use hyperdht::adht::Dht;
 use hyperrss::{BlobKey, DhtConfig, DiscoveryOptions, FeedItem, Kind, Metadata, Peer, Swarm};
-use hyperrss_aggregator::{Aggregator, AggregatorOptions, router};
+use hyperrss_aggregator::{Aggregator, AggregatorOptions, LastUpdate, router};
 use hyperrss_import::{
     RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
     RssItemData, RssItemMetadata,
@@ -43,6 +43,11 @@ fn patterned_bytes(length: usize) -> Vec<u8> {
 /// A writer announcing an RSS feed with one episode whose enclosure is [`ENCLOSURE_BYTES`] long,
 /// and whose summary embeds the episode's image.
 async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
+    writer_of_a_podcast(bootstrap, "A test podcast").await
+}
+
+/// [`writer_with_an_episode`], with the podcast titled `podcast_title`.
+async fn writer_of_a_podcast(bootstrap: SocketAddr, podcast_title: &str) -> Result<Peer> {
     let writer = Peer::writer_with_swarm(
         &Corestore::new_mem().await,
         "podcast",
@@ -61,7 +66,7 @@ async fn writer_with_an_episode(bootstrap: SocketAddr) -> Result<Peer> {
     let episode_image = put(EPISODE_IMAGE_BYTES, "image/jpeg").await?;
     let audio = put(&patterned_bytes(ENCLOSURE_BYTES), "audio/mpeg").await?;
     let feed_metadata = RssFeedMetadata {
-        title: Some("A test podcast".to_string()),
+        title: Some(podcast_title.to_string()),
         description: Some("Episodes for tests".to_string()),
         link: Some("https://example.com".to_string()),
         image: Some(artwork),
@@ -281,5 +286,157 @@ async fn followed_feeds_survive_a_restart() -> Result<()> {
         reopened.follow("not-a-feed-id"),
         Err(hyperrss_aggregator::AggregatorError::InvalidFeedId { .. })
     ));
+    Ok(())
+}
+
+/// A feed id no writer has, so it can never be opened.
+const UNREACHABLE_FEED_ID: &str = "mTUZOb3inKBFeL7H4w_asSR6TyEOMlsRADeYqh-DjR0";
+
+async fn json(response: reqwest::Response) -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(&response.text().await?)?)
+}
+
+async fn post_json(http: &reqwest::Client, url: &str, body: &str) -> Result<reqwest::Response> {
+    Ok(http
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn feeds_are_followed_and_unfollowed_over_the_api_and_remembered() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let storage = tempfile::tempdir()?;
+    let swarm = || Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap));
+    let options = AggregatorOptions {
+        feed_status_timeout: Duration::from_millis(200),
+        ..AggregatorOptions::default()
+    };
+    let aggregator =
+        Arc::new(Aggregator::open(storage.path(), swarm().await?, options.clone()).await?);
+    let origin = serve(aggregator.clone()).await?;
+    let http = reqwest::Client::new();
+    let feeds = format!("{origin}/api/feeds");
+    let follow_body = format!(r#"{{"feed_id": "{UNREACHABLE_FEED_ID}"}}"#);
+
+    let followed = post_json(&http, &feeds, &follow_body).await?;
+    assert_eq!(followed.status(), 201);
+    assert_eq!(
+        json(followed).await?,
+        serde_json::json!({"newly_followed": true})
+    );
+    assert_eq!(post_json(&http, &feeds, &follow_body).await?.status(), 200);
+    let not_an_id = post_json(&http, &feeds, r#"{"feed_id": "nope"}"#).await?;
+    assert_eq!(not_an_id.status(), 400);
+
+    // Never fetched, so it is listed with only its id and why it could not be read.
+    let listed = json(http.get(&feeds).send().await?).await?;
+    let [feed] = listed.as_array().expect("a list").as_slice() else {
+        panic!("one feed: {listed}");
+    };
+    assert_eq!(feed["feed_id"], UNREACHABLE_FEED_ID);
+    assert_eq!(feed["summary"], serde_json::Value::Null);
+    assert_eq!(feed["connected_peer_count"], 0);
+    assert_eq!(
+        feed["last_update"],
+        serde_json::json!({"state": "not_this_session"})
+    );
+    assert!(feed["problem"].is_string(), "{feed}");
+    assert_eq!(
+        feed["rss_url"],
+        format!("{origin}/feeds/{UNREACHABLE_FEED_ID}/rss.xml")
+    );
+
+    let unfollow = format!("{feeds}/{UNREACHABLE_FEED_ID}");
+    assert_eq!(http.delete(&unfollow).send().await?.status(), 204);
+    assert_eq!(http.delete(&unfollow).send().await?.status(), 404);
+    assert!(aggregator.followed_feed_ids().is_empty());
+
+    let reopened = Aggregator::open(storage.path(), swarm().await?, options).await?;
+    assert!(
+        reopened.followed_feed_ids().is_empty(),
+        "the unfollow was saved"
+    );
+    Ok(())
+}
+
+/// A refresh fetches each feed's metadata and newest items, a feed that cannot be reached does not
+/// hold up the others, and afterwards the list shows what was fetched from local data alone, even
+/// with every writer gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_fetches_every_feed_and_the_list_then_shows_it_offline() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let first = writer_of_a_podcast(bootstrap, "First podcast").await?;
+    let second = writer_of_a_podcast(bootstrap, "Second podcast").await?;
+    let storage = tempfile::tempdir()?;
+    let swarm = || Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap));
+    let options = AggregatorOptions {
+        open_timeout: Duration::from_secs(10),
+        ..AggregatorOptions::default()
+    };
+    let feed_ids = [
+        first.feed_id(),
+        second.feed_id(),
+        UNREACHABLE_FEED_ID.to_string(),
+    ];
+    {
+        let aggregator = Aggregator::open(storage.path(), swarm().await?, options.clone()).await?;
+        for feed_id in &feed_ids {
+            aggregator.follow(feed_id)?;
+        }
+
+        let statuses = aggregator.refresh_all().await;
+
+        let ids: Vec<&str> = statuses
+            .iter()
+            .map(|status| status.feed_id.as_str())
+            .collect();
+        assert_eq!(ids, feed_ids, "in the order they were followed");
+        for (status, title) in statuses.iter().zip(["First podcast", "Second podcast"]) {
+            let summary = status
+                .summary
+                .as_ref()
+                .unwrap_or_else(|| panic!("{status:?}"));
+            assert_eq!(summary.title.as_deref(), Some(title));
+            assert_eq!(summary.image, Some(BlobKey::of_blob(ARTWORK_BYTES)));
+            let item_titles: Vec<_> = summary
+                .recent_items
+                .iter()
+                .map(|item| item.title.as_deref())
+                .collect();
+            assert_eq!(item_titles, [Some("Episode 1")]);
+            assert_eq!(status.last_update, LastUpdate::Grew);
+            assert!(status.connected_peer_count > 0, "{status:?}");
+            assert_eq!(status.problem, None);
+        }
+        let unreachable = &statuses[2];
+        assert_eq!(unreachable.summary, None);
+        assert!(unreachable.problem.is_some(), "{unreachable:?}");
+    }
+    drop((first, second));
+
+    let reopened = Aggregator::open(
+        storage.path(),
+        swarm().await?,
+        AggregatorOptions {
+            feed_status_timeout: Duration::from_secs(5),
+            ..options
+        },
+    )
+    .await?;
+    let statuses = reopened.feed_statuses().await;
+    for (status, title) in statuses.iter().zip(["First podcast", "Second podcast"]) {
+        let summary = status
+            .summary
+            .as_ref()
+            .unwrap_or_else(|| panic!("{status:?}"));
+        assert_eq!(summary.title.as_deref(), Some(title));
+        assert_eq!(summary.recent_items.len(), 1);
+        assert_eq!(status.connected_peer_count, 0, "every writer is gone");
+        assert_eq!(status.last_update, LastUpdate::NotThisSession);
+    }
+    assert_eq!(statuses[2].summary, None);
     Ok(())
 }

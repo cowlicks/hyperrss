@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its `Kind`, which decides the shape of its data.
 - `KeyedBlobs::get_range` and `range_stream`.
 - `Peer::update`.
+- `Peer::connected_peer_count`.
 - `BlobKey`: a blob's key, the SHA-256 of its bytes, written in JSON as a blob reference
   (`hyperrss-blob:<sha256>`). `BlobEntry`, the value stored under it, with the blob's content type.
 

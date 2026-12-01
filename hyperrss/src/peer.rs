@@ -331,6 +331,13 @@ impl Peer {
         self.keys_core.key_pair().public
     }
 
+    /// How many peers are replicating this feed right now, counted on its `keys` core, which
+    /// every peer holding the feed replicates alongside the other three. `0` means no one this
+    /// peer can sync with is connected: the feed is offline as far as it can tell.
+    pub fn connected_peer_count(&self) -> usize {
+        self.keys_core.peer_count()
+    }
+
     /// Add a replication connection for this peer: every core currently open (and any opened
     /// later) is multiplexed over `stream` via [`Corestore::replicate`]. Call this once per
     /// physical connection (e.g. once per incoming swarm connection).

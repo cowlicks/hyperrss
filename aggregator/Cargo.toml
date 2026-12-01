@@ -18,6 +18,8 @@ thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+futures = "0.3"
 
 [dev-dependencies]
 hyperdht = { path = "../../swarm/hdht" }
