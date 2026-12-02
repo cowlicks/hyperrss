@@ -1,21 +1,41 @@
-//! Show one feed in the browser.
+//! Show feeds in the browser: one feed for testing, or the app following many hyperrss feeds.
 //!
 //! ```sh
 //! cargo run -p hyperrss-reader -- <feed-url> [--listen 127.0.0.1:0] [--no-open]
+//! cargo run -p hyperrss-reader -- --storage <dir> [--bootstrap <addr>] [--listen ...] [--no-open]
 //! ```
 //!
-//! Fetches the feed once to report on it, then serves the page on `--listen` (default: any free
-//! port on 127.0.0.1) and opens it in the default browser, unless `--no-open`. The page fetches
-//! the feed again on every reload.
+//! With a feed URL, fetches the feed once to report on it, then serves the page, which fetches it
+//! again on every reload. With `--storage`, runs the app: an aggregator keeping its feeds in
+//! `<dir>`, discovering peers on the public DHT (or a local bootstrap node with `--bootstrap`, see
+//! `hyperrss`'s `bootstrap` example), and a page that opens to the list of followed feeds.
+//!
+//! The page is served on `--listen` (default: any free port on 127.0.0.1) and opened in the
+//! default browser, unless `--no-open`.
 
-use std::{error::Error, net::SocketAddr, process::Command};
+use std::{error::Error, net::SocketAddr, path::PathBuf, process::Command, sync::Arc};
 
-use hyperrss_reader::{ReaderState, fetch_feed, http_client, router};
+use hyperrss::{DhtConfig, Swarm};
+use hyperrss_aggregator::{Aggregator, AggregatorOptions};
+use hyperrss_aggregator_http::ServeOptions;
+use hyperrss_reader::{ReaderMode, ReaderState, app_router, fetch_feed, http_client, router};
 
-const USAGE: &str = "usage: hyperrss-reader <feed-url> [--listen <addr>] [--no-open]";
+const USAGE: &str = "usage: hyperrss-reader <feed-url> [--listen <addr>] [--no-open]\n   \
+     or: hyperrss-reader --storage <dir> [--bootstrap <addr>] [--listen <addr>] [--no-open]";
+
+/// What to show.
+enum Showing {
+    /// The feed at this URL.
+    OneFeed { feed_url: String },
+    /// The app, keeping its aggregator's data in `storage_dir`.
+    FollowedFeeds {
+        storage_dir: PathBuf,
+        bootstrap: Option<SocketAddr>,
+    },
+}
 
 struct Args {
-    feed_url: String,
+    showing: Showing,
     listen: SocketAddr,
     open_browser: bool,
 }
@@ -24,14 +44,26 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
     let mut positional = Vec::new();
     let mut listen: SocketAddr = "127.0.0.1:0".parse()?;
     let mut open_browser = true;
+    let mut storage_dir = None;
+    let mut bootstrap = None;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
+        let mut value = || argv.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--listen" => {
-                let value = argv.next().ok_or("--listen needs a value")?;
+                let value = value()?;
                 listen = value
                     .parse()
                     .map_err(|e| format!("--listen {value:?}: {e}"))?;
+            }
+            "--storage" => storage_dir = Some(PathBuf::from(value()?)),
+            "--bootstrap" => {
+                let value = value()?;
+                bootstrap = Some(
+                    value
+                        .parse()
+                        .map_err(|e| format!("--bootstrap {value:?}: {e}"))?,
+                );
             }
             "--no-open" => open_browser = false,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -41,13 +73,27 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             _ => positional.push(arg),
         }
     }
-    let [feed_url] = <[String; 1]>::try_from(positional).map_err(|_| USAGE)?;
-    let parsed = reqwest::Url::parse(&feed_url).map_err(|e| format!("{feed_url:?}: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!("{feed_url:?} is not an http or https URL").into());
-    }
+    let showing = match (storage_dir, positional.as_slice()) {
+        (Some(storage_dir), []) => Showing::FollowedFeeds {
+            storage_dir,
+            bootstrap,
+        },
+        (None, [feed_url]) => {
+            if bootstrap.is_some() {
+                return Err(format!("--bootstrap needs --storage\n{USAGE}").into());
+            }
+            let parsed = reqwest::Url::parse(feed_url).map_err(|e| format!("{feed_url:?}: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(format!("{feed_url:?} is not an http or https URL").into());
+            }
+            Showing::OneFeed {
+                feed_url: feed_url.clone(),
+            }
+        }
+        _ => return Err(USAGE.into()),
+    };
     Ok(Args {
-        feed_url,
+        showing,
         listen,
         open_browser,
     })
@@ -86,15 +132,43 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let args = parse_args()?;
     let http_client = http_client()?;
 
-    match fetch_feed(&http_client, &args.feed_url).await {
-        Ok(feed) => println!(
-            "{}: {} items",
-            feed.title.as_deref().unwrap_or("(untitled feed)"),
-            feed.items.len()
-        ),
-        // Still serve: the page shows the error, and a reload retries.
-        Err(error) => eprintln!("warning: {error}"),
-    }
+    let app = match args.showing {
+        Showing::OneFeed { feed_url } => {
+            match fetch_feed(&http_client, &feed_url).await {
+                Ok(feed) => println!(
+                    "{}: {} items",
+                    feed.title.as_deref().unwrap_or("(untitled feed)"),
+                    feed.items.len()
+                ),
+                // Still serve: the page shows the error, and a reload retries.
+                Err(error) => eprintln!("warning: {error}"),
+            }
+            router(ReaderState {
+                mode: ReaderMode::OneFeed { feed_url },
+                http_client,
+            })
+        }
+        Showing::FollowedFeeds {
+            storage_dir,
+            bootstrap,
+        } => {
+            let config = match bootstrap {
+                Some(address) => DhtConfig::default().add_bootstrap_node(address),
+                None => DhtConfig::default(),
+            };
+            let swarm = Swarm::new(config).await?;
+            println!("bootstrapping the DHT...");
+            swarm.bootstrap().await?;
+            let aggregator =
+                Aggregator::open(&storage_dir, swarm, AggregatorOptions::default()).await?;
+            println!(
+                "following {} feeds, stored in {}",
+                aggregator.followed_feed_ids().len(),
+                storage_dir.display()
+            );
+            app_router(Arc::new(aggregator), ServeOptions::default(), http_client)
+        }
+    };
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let page_url = format!("http://{}/", listener.local_addr()?);
@@ -102,11 +176,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if args.open_browser {
         open_in_browser(&page_url);
     }
-    let state = ReaderState {
-        feed_url: args.feed_url,
-        http_client,
-    };
-    axum::serve(listener, router(state))
+    axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

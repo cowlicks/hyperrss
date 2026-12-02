@@ -7,17 +7,40 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header id="feed-header">
-  <img id="feed-artwork" alt="" hidden>
-  <div>
-    <h1 id="feed-title">Loading…</h1>
-    <p class="meta"><a id="feed-link" hidden></a> <span id="feed-url"></span></p>
-    <div id="feed-description"></div>
-  </div>
-  <button id="reload-button" type="button">Reload</button>
-</header>
-<p id="feed-error" role="alert" hidden></p>
-<main id="feed-items"></main>
+<!-- The app's view of every followed feed. Shown at #/ when the reader follows feeds. -->
+<section id="feed-list-view" hidden>
+  <header class="view-header">
+    <h1>Feeds</h1>
+    <button id="refresh-all-button" type="button">Refresh</button>
+  </header>
+  <form id="follow-form">
+    <label for="follow-feed-id">Follow a feed by its id</label>
+    <div class="follow-row">
+      <input id="follow-feed-id" name="feed_id" autocomplete="off" spellcheck="false" required
+             placeholder="43 characters, such as mTUZOb3inKBFeL7H4w_asSR6TyEOMlsRADeYqh-DjR0">
+      <button type="submit">Follow</button>
+    </div>
+  </form>
+  <p id="feed-list-message" role="status" hidden></p>
+  <ul id="feed-list"></ul>
+  <p id="feed-list-empty" class="meta" hidden>Not following any feeds yet.</p>
+</section>
+
+<!-- One feed's items. Shown at #/feed/<id> in the app, and always when showing one feed. -->
+<section id="feed-view" hidden>
+  <p id="back-to-feeds" hidden><a href="#/">← All feeds</a></p>
+  <header id="feed-header">
+    <img id="feed-artwork" alt="" hidden>
+    <div>
+      <h1 id="feed-title">Loading…</h1>
+      <p class="meta"><a id="feed-link" hidden></a> <span id="feed-url"></span></p>
+      <div id="feed-description"></div>
+    </div>
+    <button id="reload-button" type="button">Reload</button>
+  </header>
+  <p id="feed-error" role="alert" hidden></p>
+  <main id="feed-items"></main>
+</section>
 <script src="/app.js"></script>
 </body>
 </html>

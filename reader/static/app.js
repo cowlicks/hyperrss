@@ -1,16 +1,39 @@
-// Renders the feed served at /api/feed. Feed text is only ever inserted as text (textContent),
-// never as HTML; item HTML goes into a sandboxed iframe (see renderItemHtml).
+// Two views, chosen by the URL's hash:
+// - #/ : the list of followed feeds (the app), from the aggregator's JSON API (/api/...).
+// - #/feed/<feed id> : one feed's items, from /reader/feed, fetching the aggregator's RSS for it.
+// When the reader shows one feed (no aggregator), only the feed view exists.
+//
+// Feed text is only ever inserted as text (textContent), never as HTML; item HTML goes into a
+// sandboxed iframe (see renderItemHtml).
 "use strict";
 
-// The one place the page gets its data. In a Tauri app this becomes
-// `window.__TAURI__.core.invoke("fetch_feed")`, returning the same FeedView.
-async function loadFeed() {
-  const response = await fetch("/api/feed", { cache: "no-store" });
+// The one place the page gets a feed's items. In a Tauri app this becomes
+// `window.__TAURI__.core.invoke("fetch_feed", { url })`, returning the same FeedView.
+// `feedUrl` of null means the reader's one feed.
+async function loadFeed(feedUrl) {
+  const query = feedUrl == null ? "" : `?url=${encodeURIComponent(feedUrl)}`;
+  const response = await fetch(`/reader/feed${query}`, { cache: "no-store" });
   const body = await response.json();
   if (!response.ok) {
     throw new Error(body.error || `HTTP ${response.status}`);
   }
   return body;
+}
+
+// The aggregator's JSON API (see hyperrss-aggregator-http). Returns the parsed body, or throws
+// with the server's explanation.
+async function callApi(method, path, body) {
+  const options = { method, cache: "no-store", headers: {} };
+  if (body !== undefined) {
+    options.headers["content-type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(text || `HTTP ${response.status}`);
+  }
+  return text ? JSON.parse(text) : null;
 }
 
 function element(tag, properties = {}, children = []) {
@@ -146,17 +169,196 @@ function renderFeed(feed) {
   document.getElementById("feed-items").replaceChildren(...feed.items.map((item) => renderItem(item, feed.feed_url)));
 }
 
-async function refresh() {
+// The feed view. `feedUrl` of null means the reader's one feed.
+let shownFeedUrl = null;
+
+async function showFeed(feedUrl) {
+  shownFeedUrl = feedUrl;
   const errorBox = document.getElementById("feed-error");
   try {
-    renderFeed(await loadFeed());
+    const feed = await loadFeed(feedUrl);
+    if (feedUrl !== shownFeedUrl) return; // The user moved on while it loaded.
+    renderFeed(feed);
     errorBox.hidden = true;
   } catch (error) {
+    if (feedUrl !== shownFeedUrl) return;
     document.getElementById("feed-title").textContent = "Could not load the feed";
     errorBox.textContent = String(error.message || error);
     errorBox.hidden = false;
   }
 }
 
-document.getElementById("reload-button").addEventListener("click", refresh);
-refresh();
+function clearFeedView() {
+  document.title = "hyperrss reader";
+  document.getElementById("feed-title").textContent = "Loading…";
+  document.getElementById("feed-artwork").hidden = true;
+  document.getElementById("feed-link").hidden = true;
+  document.getElementById("feed-url").textContent = "";
+  document.getElementById("feed-description").replaceChildren();
+  document.getElementById("feed-items").replaceChildren();
+  document.getElementById("feed-error").hidden = true;
+}
+
+// --- The list of followed feeds -----------------------------------------------------------------
+
+function showListMessage(text, isError) {
+  const message = document.getElementById("feed-list-message");
+  message.textContent = text;
+  message.classList.toggle("error", Boolean(isError));
+  message.hidden = !text;
+}
+
+// "online" when a peer is replicating the feed, and how the last update went this session.
+function feedState(status) {
+  const online = status.connected_peer_count > 0;
+  const peers = online
+    ? `online, ${status.connected_peer_count} peer${status.connected_peer_count === 1 ? "" : "s"}`
+    : "offline";
+  const update = {
+    not_this_session: "not updated yet",
+    up_to_date: "up to date",
+    grew: "updated",
+    failed: "update failed",
+  }[status.last_update.state] || status.last_update.state;
+  return { online, text: `${peers} · ${update}` };
+}
+
+function renderFeedRow(status) {
+  const summary = status.summary;
+  const title = (summary && summary.title) || status.feed_id;
+  const titleLink = element("a", { href: `#/feed/${status.feed_id}`, textContent: title });
+  const state = feedState(status);
+  const badge = element("span", {
+    className: `feed-state ${state.online ? "online" : "offline"}`,
+    textContent: state.text,
+  });
+  const children = [element("h2", {}, [titleLink]), element("p", { className: "meta" }, [badge])];
+  if (status.last_update.state === "failed") {
+    children.push(element("p", { className: "meta problem", textContent: status.last_update.error }));
+  }
+  if (status.problem) {
+    children.push(element("p", { className: "meta problem", textContent: status.problem }));
+  }
+  if (summary && summary.recent_items.length > 0) {
+    const items = summary.recent_items.map((item) =>
+      element("li", {}, [
+        element("span", { textContent: item.title || "(untitled)" }),
+        item.published
+          ? element("time", { className: "meta", dateTime: item.published, textContent: ` ${formatDate(item.published)}` })
+          : null,
+      ]),
+    );
+    children.push(element("ul", { className: "recent-items" }, items));
+  }
+  if (summary && summary.title) {
+    children.push(element("p", { className: "meta feed-id", textContent: status.feed_id }));
+  }
+  const unfollowButton = element("button", { type: "button", textContent: "Unfollow", className: "unfollow" });
+  unfollowButton.addEventListener("click", () => unfollow(status.feed_id, title));
+  const artwork = status.image_url
+    ? element("img", { className: "feed-row-artwork", src: status.image_url, alt: "", loading: "lazy" })
+    : element("div", { className: "feed-row-artwork placeholder" });
+  return element("li", { className: "feed-row" }, [artwork, element("div", {}, children), unfollowButton]);
+}
+
+function renderFeedList(statuses) {
+  document.getElementById("feed-list").replaceChildren(...statuses.map(renderFeedRow));
+  document.getElementById("feed-list-empty").hidden = statuses.length > 0;
+}
+
+async function showFeedList() {
+  document.title = "Feeds · hyperrss reader";
+  try {
+    renderFeedList(await callApi("GET", "/api/feeds"));
+  } catch (error) {
+    showListMessage(`Could not list the feeds: ${error.message || error}`, true);
+  }
+}
+
+async function refreshAll() {
+  const button = document.getElementById("refresh-all-button");
+  button.disabled = true;
+  button.textContent = "Refreshing…";
+  showListMessage("Fetching every feed's newest items. A feed no one is serving takes a while.");
+  try {
+    const statuses = await callApi("POST", "/api/refresh");
+    renderFeedList(statuses);
+    const failed = statuses.filter((status) => status.problem || status.last_update.state === "failed").length;
+    showListMessage(failed ? `Refreshed. ${failed} of ${statuses.length} could not be updated.` : "Refreshed.");
+  } catch (error) {
+    showListMessage(`Could not refresh: ${error.message || error}`, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Refresh";
+  }
+}
+
+async function follow(event) {
+  event.preventDefault();
+  const input = document.getElementById("follow-feed-id");
+  const feedId = input.value.trim();
+  if (!feedId) return;
+  try {
+    const result = await callApi("POST", "/api/feeds", { feed_id: feedId });
+    input.value = "";
+    showListMessage(result.newly_followed ? "Followed. Refresh to fetch it." : "Already following that feed.");
+    await showFeedList();
+  } catch (error) {
+    showListMessage(`Could not follow it: ${error.message || error}`, true);
+  }
+}
+
+async function unfollow(feedId, title) {
+  if (!window.confirm(`Unfollow ${title}?`)) return;
+  try {
+    await callApi("DELETE", `/api/feeds/${encodeURIComponent(feedId)}`);
+    showListMessage(`Unfollowed ${title}.`);
+    await showFeedList();
+  } catch (error) {
+    showListMessage(`Could not unfollow it: ${error.message || error}`, true);
+  }
+}
+
+// --- Choosing a view ----------------------------------------------------------------------------
+
+let followsFeeds = false;
+
+function route() {
+  const listView = document.getElementById("feed-list-view");
+  const feedView = document.getElementById("feed-view");
+  const feedMatch = window.location.hash.match(/^#\/feed\/([A-Za-z0-9_-]+)$/);
+  if (!followsFeeds) {
+    listView.hidden = true;
+    feedView.hidden = false;
+    showFeed(null);
+    return;
+  }
+  document.getElementById("back-to-feeds").hidden = false;
+  if (feedMatch) {
+    listView.hidden = true;
+    feedView.hidden = false;
+    clearFeedView();
+    showFeed(`${window.location.origin}/feeds/${feedMatch[1]}/rss.xml`);
+  } else {
+    feedView.hidden = true;
+    listView.hidden = false;
+    shownFeedUrl = undefined;
+    showFeedList();
+  }
+}
+
+async function start() {
+  try {
+    const config = await (await fetch("/reader/config", { cache: "no-store" })).json();
+    followsFeeds = config.follows_feeds;
+  } catch (error) {
+    followsFeeds = false;
+  }
+  document.getElementById("reload-button").addEventListener("click", () => showFeed(shownFeedUrl));
+  document.getElementById("refresh-all-button").addEventListener("click", refreshAll);
+  document.getElementById("follow-form").addEventListener("submit", follow);
+  window.addEventListener("hashchange", route);
+  route();
+}
+
+start();

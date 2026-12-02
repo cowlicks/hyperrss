@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{Router, extract::State, http::StatusCode, routing::get};
-use hyperrss_reader::{ReaderState, http_client, router};
+use hyperrss_reader::{ReaderMode, ReaderState, http_client, router};
 use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -57,7 +57,7 @@ async fn start_reader(feed_url: String) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let state = ReaderState {
-        feed_url,
+        mode: ReaderMode::OneFeed { feed_url },
         http_client: http_client().unwrap(),
     };
     tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -71,7 +71,7 @@ async fn the_feed_is_served_as_json_and_refetched_on_every_request() -> TestResu
     let reader = start_reader(feed_url.clone()).await;
     let http = reqwest::Client::new();
 
-    let response = http.get(format!("{reader}/api/feed")).send().await?;
+    let response = http.get(format!("{reader}/reader/feed")).send().await?;
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["content-type"], "application/json");
     let feed: Value = serde_json::from_str(&response.text().await?)?;
@@ -87,7 +87,7 @@ async fn the_feed_is_served_as_json_and_refetched_on_every_request() -> TestResu
     assert_eq!(item["enclosures"][0]["byte_length"], 10);
 
     *feed_xml.lock().unwrap() = podcast_xml(&["first", "second"]);
-    let response = http.get(format!("{reader}/api/feed")).send().await?;
+    let response = http.get(format!("{reader}/reader/feed")).send().await?;
     let feed: Value = serde_json::from_str(&response.text().await?)?;
     let titles: Vec<&str> = feed["items"]
         .as_array()
@@ -110,7 +110,7 @@ async fn a_feed_that_cannot_be_fetched_or_parsed_is_a_bad_gateway_with_the_reaso
     ] {
         let feed_url = format!("{feed_server}{path}");
         let reader = start_reader(feed_url.clone()).await;
-        let response = http.get(format!("{reader}/api/feed")).send().await?;
+        let response = http.get(format!("{reader}/reader/feed")).send().await?;
         assert_eq!(response.status(), 502, "{path}");
         let body: Value = serde_json::from_str(&response.text().await?)?;
         assert_eq!(body["feed_url"], feed_url.as_str());
@@ -129,7 +129,7 @@ async fn the_page_and_its_script_and_styles_are_served() -> TestResult {
         (
             "/app.js",
             "text/javascript; charset=utf-8",
-            "async function loadFeed()",
+            "async function loadFeed(",
         ),
         (
             "/style.css",
@@ -142,5 +142,33 @@ async fn the_page_and_its_script_and_styles_are_served() -> TestResult {
         assert_eq!(response.headers()["content-type"], content_type, "{path}");
         assert!(response.text().await?.contains(expected_text), "{path}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_feed_mode_says_so_and_fetches_another_feed_when_asked() -> TestResult {
+    let feed_server = start_feed_server(Arc::new(Mutex::new(podcast_xml(&["first"])))).await;
+    let reader = start_reader("http://127.0.0.1:1/unreachable.xml".to_string()).await;
+    let http = reqwest::Client::new();
+
+    let config: Value = serde_json::from_str(
+        &http
+            .get(format!("{reader}/reader/config"))
+            .send()
+            .await?
+            .text()
+            .await?,
+    )?;
+    assert_eq!(config, serde_json::json!({"follows_feeds": false}));
+
+    let other_feed = format!("{feed_server}/feed.xml");
+    let response = http
+        .get(format!("{reader}/reader/feed"))
+        .query(&[("url", &other_feed)])
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let feed: Value = serde_json::from_str(&response.text().await?)?;
+    assert_eq!(feed["feed_url"], other_feed.as_str());
     Ok(())
 }

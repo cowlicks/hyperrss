@@ -2,13 +2,16 @@
 name = "hyperrss-reader"
 version = "0.1.0"
 edition = "2024"
-description = "A minimal RSS reader for testing: fetch one feed over HTTP and show it in the browser"
+description = "An RSS reader in the browser: one feed for testing, or an app following many hyperrss feeds"
 license = "MIT OR Apache-2.0"
 
-# Reads feeds over HTTP like any other RSS client, so it deliberately does not depend on
-# `hyperrss`, `hyperrss-import` or any Hypercore crate. It works the same against an original feed
-# and against `hyperrss-aggregator`'s RSS.
+# Reads feeds over HTTP like any other RSS client, so it works the same against an original feed
+# and against an aggregator's RSS. The app mode runs an aggregator in the same process and talks to
+# it only through `hyperrss-aggregator-http`'s routes.
 [dependencies]
+hyperrss = { path = "../hyperrss" }
+hyperrss-aggregator = { path = "../aggregator" }
+hyperrss-aggregator-http = { path = "../aggregator-http" }
 axum = "0.8"
 feed-rs = "3.1"
 # The version feed-rs 3.1 uses, for its dates.
@@ -20,3 +23,12 @@ thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# For the app-mode test, which follows a real writer over an isolated DHT using the aggregator's
+# shared test helpers.
+corestore = { path = "../../store" }
+futures-lite = "2"
+hyperdht = { path = "../../swarm/hdht" }
+hyperrss-import = { path = "../import" }
+tempfile = "3.10.0"

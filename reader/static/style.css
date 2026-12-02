@@ -63,3 +63,33 @@ summary { cursor: pointer; color: var(--muted-text); font-size: 0.875rem; }
 @media (max-width: 30rem) {
   #feed-header, .item { flex-direction: column; }
 }
+
+/* The list of followed feeds. */
+.view-header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+#follow-form { margin: 1rem 0; }
+#follow-form label { display: block; color: var(--muted-text); font-size: 0.875rem; margin-bottom: 0.25rem; }
+.follow-row { display: flex; gap: 0.5rem; }
+.follow-row input {
+  flex: 1; min-width: 0; font: inherit; padding: 0.35rem 0.6rem; border-radius: 0.4rem;
+  border: 1px solid var(--border); background: var(--card-background); color: var(--text);
+}
+#feed-list-message { margin: 0.5rem 0; color: var(--muted-text); }
+#feed-list-message.error, .problem { color: var(--error-text); }
+#feed-list { list-style: none; margin: 0; padding: 0; }
+.feed-row {
+  display: flex; gap: 1rem; align-items: flex-start; margin-top: 1rem; padding: 1rem;
+  background: var(--card-background); border: 1px solid var(--border); border-radius: 0.6rem;
+}
+.feed-row > div { flex: 1; min-width: 0; }
+.feed-row-artwork { width: 4.5rem; height: 4.5rem; object-fit: cover; border-radius: 0.4rem; flex: none; }
+.feed-row-artwork.placeholder { background: var(--border); }
+.feed-state::before { content: "● "; }
+.feed-state.online::before { color: #3a9a4a; }
+.feed-state.offline::before { color: var(--muted-text); }
+.recent-items { margin: 0.4rem 0 0; padding-left: 1.1rem; font-size: 0.925rem; }
+.feed-id { font-family: ui-monospace, monospace; font-size: 0.75rem; }
+#back-to-feeds { margin: 0 0 1rem; }
+button:disabled { opacity: 0.6; cursor: progress; }
+@media (max-width: 30rem) {
+  .feed-row { flex-direction: column; }
+}

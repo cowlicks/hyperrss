@@ -13,8 +13,10 @@ A Cargo workspace. Each crate is a directory at the top level:
   RSS for existing podcast and feed apps (streaming files from the peer-to-peer network with HTTP
   Range support) and through a JSON API to follow, unfollow, list and refresh. Its binary is the
   standalone `hyperrss-aggregator`.
-- `reader/` (`hyperrss-reader`): a minimal RSS reader for testing. Shows one feed, fetched over
-  HTTP like any RSS client, in the browser. Works on any feed, including the aggregator's.
+- `reader/` (`hyperrss-reader`): an RSS reader in the browser, and the app. Given a feed URL it
+  shows that one feed, fetched over HTTP like any RSS client (works on any feed, including the
+  aggregator's). Given `--storage` it is the app: it runs an aggregator in the same process and
+  opens to the list of followed feeds.
 
 How a feed is laid out on its Hypercores, at the level another implementation needs, is in
 [`SCHEMA.md`](./SCHEMA.md).
@@ -84,8 +86,21 @@ It serves a page on a free local port (`--listen` to choose) and opens it in the
 their dates, durations, episode images, players for audio and video, and their HTML; reloading it
 fetches the feed again. Item HTML is shown in a sandboxed frame where scripts cannot run.
 
+To run the app, which follows many hyperrss feeds:
+
+```sh
+cargo run -p hyperrss-reader -- --storage ./app-store                        # public DHT
+cargo run -p hyperrss-reader -- --storage ./app-store --bootstrap 127.0.0.1:PORT
+```
+
+It opens to the list of followed feeds. Paste a feed id to follow it, then **Refresh** to fetch
+every feed's newest items; each feed shows whether a peer is serving it and how its last update
+went, and opens to its items. Startup fetches nothing: feeds are read from what is stored until a
+refresh. The app runs an aggregator in the same process but uses it only through
+`hyperrss-aggregator-http`'s routes (`/feeds/`, `/api/`), as any client would.
+
 The reader is split so it can move into a native (Tauri) app later: Rust parses the feed into
-plain structs served as JSON at `/api/feed`, and a static page in `reader/static/` renders them.
+plain structs served as JSON at `/reader/feed`, and a static page in `reader/static/` renders them.
 
 ## formatting
 
