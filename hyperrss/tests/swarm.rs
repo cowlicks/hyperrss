@@ -46,7 +46,9 @@ async fn bootstrap_node() -> Result<std::net::SocketAddr> {
     let mut bs = Dht::with_config(
         DhtConfig::default()
             .empty_bootstrap_nodes()
-            .set_address("127.0.0.1:0".parse()?),
+            .set_address("127.0.0.1:0".parse()?)
+            // Bound to loopback, so its `local_addr` is an address peers can use.
+            .bind("127.0.0.1:0")?,
     )
     .await?;
     let addr = bs.local_addr()?;

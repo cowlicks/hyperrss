@@ -24,11 +24,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:0".to_string());
 
-    // `empty_bootstrap_nodes` means "join no network": this node *is* the network.
+    // `empty_bootstrap_nodes` means "join no network": this node *is* the network. Bound to
+    // `addr` as well as told it: a node otherwise binds every interface, and the address it
+    // printed would be `0.0.0.0`, which nobody can bootstrap against.
     let mut dht = Dht::with_config(
         DhtConfig::default()
             .empty_bootstrap_nodes()
-            .set_address(addr.parse()?),
+            .set_address(addr.parse()?)
+            .bind(addr.as_str())?,
     )
     .await?;
 
