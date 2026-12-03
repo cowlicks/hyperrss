@@ -71,8 +71,13 @@ from their own servers, such as Apple Podcasts.
 
 Set `RUST_LOG=hyperrss=debug,hyperswarm=debug` to watch discovery happen.
 
-Two peers that are both behind NAT will not connect yet: holepunching is unimplemented in
-`hyperdht`. Same-machine, same-LAN, and one-public-peer all work.
+Two peers that are both behind NAT holepunch through to each other, as JS hyperdht's do, so
+long as at most one of the NATs is random (gives a new port per destination, as symmetric and
+most carrier-grade NATs do). Two random NATs cannot connect: that needs blind relays, which
+`hyperdht` does not have yet. Holepunching is tested on simulated NATs (`tapnat`) and against JS,
+not yet across real networks. Same-machine and one-public-peer work. Two peers behind the same
+NAT have no LAN shortcut yet (JS connects to the private address directly), so they rely on the
+NAT letting them reach each other's external address.
 
 To see what a feed app gets, open any feed URL, original or the aggregator's, in the reader:
 
