@@ -50,26 +50,20 @@ pub struct SchemeRequest {
     pub respond: Box<dyn FnOnce(Response<Vec<u8>>) + Send>,
 }
 
-/// Answer every request from `requests` with `router`, concurrently, until `requests` ends.
-pub async fn serve_scheme_requests(router: Router, requests: impl Stream<Item = SchemeRequest>) {
+/// Answer every request from `requests`, concurrently, until `requests` ends, each with the router
+/// `current_router` gives when it arrives: the app swaps its not-ready page for the app's routes
+/// once the aggregator is open.
+pub async fn serve_scheme_requests(
+    current_router: impl Fn() -> Router,
+    requests: impl Stream<Item = SchemeRequest>,
+) {
     requests
         .for_each_concurrent(None, |scheme_request| {
-            let router = router.clone();
+            let router = current_router();
             async move {
                 let response = respond_with_router(router, scheme_request.request).await;
                 (scheme_request.respond)(response);
             }
-        })
-        .await;
-}
-
-/// Answer every request from `requests` with `503 Service Unavailable` and `reason`, for when the
-/// app could not start. The page shows the reason in place of the app.
-pub async fn refuse_scheme_requests(reason: String, requests: impl Stream<Item = SchemeRequest>) {
-    requests
-        .for_each(|scheme_request| {
-            (scheme_request.respond)(text_response(StatusCode::SERVICE_UNAVAILABLE, &reason));
-            async {}
         })
         .await;
 }
@@ -183,28 +177,25 @@ mod test {
         axum::http::Request::get(uri).body(Vec::new()).unwrap()
     }
 
-    #[tokio::test]
-    async fn a_request_is_answered_by_the_router() {
-        let router = Router::new().route("/hello", get(|| async { "hello" }));
-        let (scheme_request, response) =
-            from_the_webview(get_request("hyperrss://localhost/hello"));
-        serve_scheme_requests(router, futures::stream::iter([scheme_request])).await;
+    /// The body of `GET /` through [`serve_scheme_requests`], with `current_router`.
+    async fn body_through_the_scheme(current_router: impl Fn() -> Router) -> Vec<u8> {
+        let (scheme_request, response) = from_the_webview(get_request("hyperrss://localhost/"));
+        serve_scheme_requests(current_router, futures::stream::iter([scheme_request])).await;
         let response = answer(&response);
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.body(), b"hello");
+        response.into_body()
     }
 
     #[tokio::test]
-    async fn requests_are_refused_with_the_reason() {
-        let (scheme_request, response) = from_the_webview(get_request("hyperrss://localhost/"));
-        refuse_scheme_requests(
-            "no DHT".to_string(),
-            futures::stream::iter([scheme_request]),
-        )
-        .await;
-        let response = answer(&response);
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.body(), b"no DHT");
+    async fn each_request_is_answered_by_the_router_current_when_it_arrives() {
+        let saying =
+            |text: &'static str| Router::new().route("/", get(move || async move { text }));
+        let current_router = Mutex::new(saying("starting"));
+        let current = || current_router.lock().unwrap().clone();
+
+        assert_eq!(body_through_the_scheme(current).await, b"starting");
+        *current_router.lock().unwrap() = saying("ready");
+        assert_eq!(body_through_the_scheme(current).await, b"ready");
     }
 
     #[test]

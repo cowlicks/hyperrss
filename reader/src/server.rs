@@ -76,6 +76,20 @@ struct ReaderConfig {
     /// `true` in the app, where the page opens to the list of followed feeds and manages them
     /// through the aggregator's JSON API; `false` when showing one feed.
     follows_feeds: bool,
+    /// Present while the app cannot show its feeds yet ([`app_not_ready_router`]): the page shows
+    /// why in their place, and while it is still starting, asks again until this is gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_ready: Option<AppNotReady>,
+}
+
+/// Why the app cannot show its feeds yet. See [`app_not_ready_router`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", content = "message", rename_all = "snake_case")]
+pub enum AppNotReady {
+    /// Still starting, for this reason (such as connecting to the network); ready soon.
+    Starting(String),
+    /// Could not start, for this reason; it will not become ready.
+    Failed(String),
 }
 
 /// The query of `GET /reader/feed`.
@@ -88,6 +102,41 @@ struct FeedQuery {
 /// The reader's own routes, for `state`. Serve them with `axum::serve`; for the app, use
 /// [`app_router`].
 pub fn router(state: ReaderState) -> Router {
+    page_routes()
+        .route("/reader/config", get(reader_config))
+        .route("/reader/feed", get(reader_feed))
+        .with_state(Arc::new(state))
+}
+
+/// The app's page before its [`Aggregator`] is ready: the page itself, and `/reader/config` saying
+/// why it is not ready, which the page shows in place of the feeds. Every other path is
+/// `503 Service Unavailable` with the same reason. An application swaps it for [`app_router`]
+/// once the aggregator is open, and the page, which keeps asking while starting, moves on.
+pub fn app_not_ready_router(not_ready: AppNotReady) -> Router {
+    let reason = match &not_ready {
+        AppNotReady::Starting(message) | AppNotReady::Failed(message) => message.clone(),
+    };
+    let config = ReaderConfig {
+        follows_feeds: true,
+        not_ready: Some(not_ready),
+    };
+    let config = Arc::new(serde_json::to_value(config).expect("a ReaderConfig always serializes"));
+    page_routes()
+        .route(
+            "/reader/config",
+            get(move || {
+                let config = config.clone();
+                async move { Json((*config).clone()) }
+            }),
+        )
+        .fallback(move || {
+            let reason = reason.clone();
+            async move { (StatusCode::SERVICE_UNAVAILABLE, reason) }
+        })
+}
+
+/// The page, its script and its styles.
+fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route(
             "/",
@@ -101,9 +150,6 @@ pub fn router(state: ReaderState) -> Router {
             "/style.css",
             get(|| static_file("text/css; charset=utf-8", STYLE_CSS)),
         )
-        .route("/reader/config", get(reader_config))
-        .route("/reader/feed", get(reader_feed))
-        .with_state(Arc::new(state))
 }
 
 /// The app: the reader's routes in [`ReaderMode::FollowedFeeds`], merged with `aggregator`'s
@@ -130,6 +176,7 @@ async fn static_file(content_type: &'static str, body: &'static str) -> Response
 async fn reader_config(State(state): State<Arc<ReaderState>>) -> Json<ReaderConfig> {
     Json(ReaderConfig {
         follows_feeds: matches!(state.mode, ReaderMode::FollowedFeeds { .. }),
+        not_ready: None,
     })
 }
 

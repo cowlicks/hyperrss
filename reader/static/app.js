@@ -352,13 +352,38 @@ function route() {
   }
 }
 
-async function start() {
+// The page's mode. `not_ready` is present while the app cannot show its feeds yet.
+async function readConfig() {
   try {
-    const config = await (await fetch("/reader/config", { cache: "no-store" })).json();
-    followsFeeds = config.follows_feeds;
+    return await (await fetch("/reader/config", { cache: "no-store" })).json();
   } catch (error) {
-    followsFeeds = false;
+    return { follows_feeds: false };
   }
+}
+
+// While the app is starting, show why and ask again; once it is ready, return its config. Returns
+// null if it failed to start, leaving the reason shown.
+async function waitUntilReady() {
+  const startupView = document.getElementById("startup-view");
+  const startupMessage = document.getElementById("startup-message");
+  let config = await readConfig();
+  while (config.not_ready) {
+    startupView.hidden = false;
+    startupMessage.textContent = config.not_ready.message;
+    const failed = config.not_ready.state === "failed";
+    startupMessage.classList.toggle("failed", failed);
+    if (failed) return null;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    config = await readConfig();
+  }
+  startupView.hidden = true;
+  return config;
+}
+
+async function start() {
+  const config = await waitUntilReady();
+  if (config == null) return;
+  followsFeeds = config.follows_feeds;
   document.getElementById("reload-button").addEventListener("click", () => showFeed(shownFeedId));
   document.getElementById("refresh-all-button").addEventListener("click", refreshAll);
   document.getElementById("follow-form").addEventListener("submit", follow);

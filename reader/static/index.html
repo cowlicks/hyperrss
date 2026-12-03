@@ -7,6 +7,12 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<!-- Shown in the app while it cannot show its feeds yet: starting, or failed to start. -->
+<section id="startup-view" hidden>
+  <h1>hyperrss</h1>
+  <p id="startup-message" role="status"></p>
+</section>
+
 <!-- The app's view of every followed feed. Shown at #/ when the reader follows feeds. -->
 <section id="feed-list-view" hidden>
   <header class="view-header">

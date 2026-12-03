@@ -14,16 +14,23 @@
 //! The aggregator runs on a thread of its own, driven by one future; closing the window ends the
 //! process, and with it seeding.
 
-use std::{error::Error, fs::File, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    error::Error,
+    fs::File,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use futures::channel::mpsc;
 use hyperrss::{DhtConfig, Swarm};
 use hyperrss_aggregator::{Aggregator, AggregatorOptions};
 use hyperrss_aggregator_http::{ServeOptions, blob_routes};
 use hyperrss_desktop::{
-    SCHEME, SchemeRequest, blob_server_router, blob_server_token, refuse_scheme_requests,
-    scheme_origin, serve_scheme_requests,
+    SCHEME, SchemeRequest, blob_server_router, blob_server_token, scheme_origin,
+    serve_scheme_requests,
 };
+use hyperrss_reader::{AppNotReady, app_not_ready_router};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 const USAGE: &str = "usage: hyperrss-desktop [--storage <dir>] [--bootstrap <addr>]";
@@ -120,8 +127,9 @@ fn start_logging(storage_dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The app's thread: open the aggregator, then answer the webview's requests and serve files until
-/// the process ends. If the app cannot start, every request is answered with why.
+/// The app's thread: answer the webview's requests from the start, with a page saying the app is
+/// starting until the aggregator is open, then with the app; serve files until the process ends. If
+/// the app cannot start, the page says why.
 fn run_app(
     storage_dir: PathBuf,
     bootstrap: Option<SocketAddr>,
@@ -132,25 +140,43 @@ fn run_app(
         .enable_all()
         .build()
         .expect("a tokio runtime can be built");
-    runtime.block_on(async move {
+    // The window's page loads at once and says the app is starting, until the app's routes
+    // replace it.
+    let current_router = Mutex::new(app_not_ready_router(AppNotReady::Starting(
+        "Connecting to the peer-to-peer network…".to_string(),
+    )));
+    let set_router = |router| {
+        *current_router
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = router;
+    };
+    let open_then_serve_blobs = async {
         match open_app(&storage_dir, bootstrap).await {
             Ok(app) => {
-                let serve_blobs = async {
-                    if let Err(error) = axum::serve(app.blob_listener, app.blob_server).await {
-                        tracing::error!(%error, "the blob server stopped");
-                    }
-                };
-                futures::join!(
-                    serve_scheme_requests(app.router, scheme_requests),
-                    serve_blobs
-                );
+                set_router(app.router);
+                if let Err(error) = axum::serve(app.blob_listener, app.blob_server).await {
+                    tracing::error!(%error, "the blob server stopped");
+                }
             }
             Err(error) => {
                 tracing::error!(%error, "could not start the app");
-                let reason = format!("hyperrss could not start: {error}");
-                refuse_scheme_requests(reason, scheme_requests).await;
+                set_router(app_not_ready_router(AppNotReady::Failed(format!(
+                    "hyperrss could not start: {error}"
+                ))));
             }
         }
+    };
+    let get_router = || {
+        current_router
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    };
+    runtime.block_on(async {
+        futures::join!(
+            open_then_serve_blobs,
+            serve_scheme_requests(get_router, scheme_requests)
+        );
     });
 }
 

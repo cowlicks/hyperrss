@@ -3,7 +3,10 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{Router, extract::State, http::StatusCode, routing::get};
-use hyperrss_reader::{ReaderMode, ReaderState, http_client, router};
+use hyperrss_reader::{
+    AppNotReady, ReaderMode, ReaderState, app_not_ready_router, http_client, router,
+};
+use tower::ServiceExt;
 use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -156,4 +159,44 @@ async fn one_feed_mode_says_so() -> TestResult {
     )?;
     assert_eq!(config, serde_json::json!({"follows_feeds": false}));
     Ok(())
+}
+
+/// `GET path` from `app`, without a server: its status and body.
+async fn get_from(app: Router, path: &str) -> (StatusCode, String) {
+    let request = axum::http::Request::get(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn an_app_not_ready_serves_its_page_and_says_why() {
+    let starting = app_not_ready_router(AppNotReady::Starting("Connecting…".to_string()));
+    let (status, page) = get_from(starting.clone(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("startup-view"), "{page}");
+    let (_, config) = get_from(starting.clone(), "/reader/config").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&config).unwrap(),
+        serde_json::json!({
+            "follows_feeds": true,
+            "not_ready": {"state": "starting", "message": "Connecting…"},
+        })
+    );
+    assert_eq!(
+        get_from(starting, "/api/feeds").await,
+        (StatusCode::SERVICE_UNAVAILABLE, "Connecting…".to_string())
+    );
+
+    let failed = app_not_ready_router(AppNotReady::Failed("no DHT".to_string()));
+    let (_, config) = get_from(failed, "/reader/config").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&config).unwrap()["not_ready"],
+        serde_json::json!({"state": "failed", "message": "no DHT"})
+    );
 }

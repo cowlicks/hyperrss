@@ -20,7 +20,7 @@ pub mod server;
 pub use feed_view::{
     EnclosureDisplay, EnclosureView, FeedView, ItemView, ReaderError, fetch_feed, parse_feed,
 };
-pub use server::{ReaderMode, ReaderState, app_router, router};
+pub use server::{AppNotReady, ReaderMode, ReaderState, app_not_ready_router, app_router, router};
 
 /// The HTTP client the reader fetches feeds with.
 ///
