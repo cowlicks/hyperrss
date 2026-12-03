@@ -1,0 +1,31 @@
+[package]
+name = "hyperrss-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "The hyperrss reader app as a desktop app, in a Tauri window"
+license = "MIT OR Apache-2.0"
+
+# The reader's page and routes, unchanged, served to a Tauri webview through a custom URL scheme,
+# with files on a guarded loopback port, and the aggregator in the same process.
+[dependencies]
+hyperrss = { path = "../hyperrss" }
+hyperrss-aggregator = { path = "../aggregator" }
+hyperrss-aggregator-http = { path = "../aggregator-http" }
+hyperrss-reader = { path = "../reader" }
+axum = "0.8"
+futures = "0.3"
+# For the blob server's per-launch token.
+getrandom = "0.3"
+# 2.13: an older tauri can resolve against newer tauri-utils it does not build with.
+tauri = "2.13"
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+# To call the reader's routes without a server (`ServiceExt::oneshot`).
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+tauri-build = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

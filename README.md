@@ -17,6 +17,9 @@ A Cargo workspace. Each crate is a directory at the top level:
   shows that one feed, fetched over HTTP like any RSS client (works on any feed, including the
   aggregator's). Given `--storage` it is the app: it runs an aggregator in the same process and
   opens to the list of followed feeds.
+- `desktop/` (`hyperrss-desktop`): the app in a desktop window (Tauri). Not a default workspace
+  member, since it needs the system webview's libraries (WebKitGTK on Linux): build it with
+  `-p hyperrss-desktop` or `--workspace`.
 
 How a feed is laid out on its Hypercores, at the level another implementation needs, is in
 [`SCHEMA.md`](./SCHEMA.md).
@@ -102,10 +105,25 @@ It opens to the list of followed feeds. Paste a feed id to follow it, then **Ref
 every feed's newest items; each feed shows whether a peer is serving it and how its last update
 went, and opens to its items. Startup fetches nothing: feeds are read from what is stored until a
 refresh. The app runs an aggregator in the same process but uses it only through
-`hyperrss-aggregator-http`'s routes (`/feeds/`, `/api/`), as any client would.
+`hyperrss-aggregator-http`'s routes (`/feeds/`, `/api/`), as any client would. Rust parses each
+feed into plain structs served as JSON at `/reader/feed`, and a static page in `reader/static/`
+renders them.
 
-The reader is split so it can move into a native (Tauri) app later: Rust parses the feed into
-plain structs served as JSON at `/reader/feed`, and a static page in `reader/static/` renders them.
+The same app in a desktop window:
+
+```sh
+cargo run --release -p hyperrss-desktop                                 # public DHT
+cargo run --release -p hyperrss-desktop -- --bootstrap 127.0.0.1:PORT --storage ./desktop-store
+```
+
+It keeps its feeds in the platform's app data directory (`--storage` to choose) and logs to
+`hyperrss-desktop.log` there. The window loads the page from a custom URL scheme answered in the
+same process, so the JSON API is on no port. Files are the exception: WebKitGTK plays audio and
+video only over HTTP, so they are served on a loopback port, under a random per-launch path and
+only to requests for that address. Closing the window stops seeding.
+
+`scripts/import_feeds.sh <dir>` mirrors a few real feeds (Skeptoid, Chapo Trap House, xkcd) with a
+local bootstrap node and prints their ids and the `--bootstrap` address to follow them with.
 
 ## formatting
 
