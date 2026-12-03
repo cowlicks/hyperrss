@@ -5,14 +5,14 @@
 //! cargo run -p hyperrss-reader -- --storage <dir>     # the app: follow many hyperrss feeds
 //! ```
 //!
-//! It reads feeds the way any RSS client does, over HTTP, so it shows exactly what a podcast or
-//! feed app would get, from an original feed or from an aggregator's RSS alike. The app runs a
-//! `hyperrss-aggregator` in the same process, behind that aggregator's own HTTP routes; the
-//! reader's code ([`FeedView`], [`fetch_feed`]) does not use Hypercores.
+//! It reads feeds as RSS, so it shows exactly what a podcast or feed app would get, from an
+//! original feed or from an aggregator's RSS alike. The app runs a `hyperrss-aggregator` in the same
+//! process, behind that aggregator's own routes; the reader's code ([`FeedView`], [`fetch_feed`],
+//! [`parse_feed`]) does not use Hypercores.
 //!
-//! Split for a later move into a native (Tauri) app: [`fetch_feed`] returns plain serializable
-//! view structs ([`FeedView`]); the [`server`] only serves them as JSON next to a static page
-//! (`static/`), which renders everything in the browser.
+//! The [`server`]'s routes serve plain serializable view structs ([`FeedView`]) as JSON next to a
+//! static page (`static/`), which renders everything. The same routes are served over HTTP by the
+//! `hyperrss-reader` binary and through a webview's custom scheme by `hyperrss-desktop`.
 
 mod feed_view;
 pub mod server;

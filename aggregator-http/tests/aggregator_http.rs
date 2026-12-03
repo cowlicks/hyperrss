@@ -12,7 +12,7 @@ use common::{
 };
 use hyperrss::{BlobKey, DhtConfig, Swarm};
 use hyperrss_aggregator::{Aggregator, AggregatorOptions};
-use hyperrss_aggregator_http::{ServeOptions, router};
+use hyperrss_aggregator_http::{ServeOptions, blob_routes, feed_routes, router};
 
 /// Serve `aggregator`'s routes on a local port, returning their origin.
 async fn serve(aggregator: Arc<Aggregator>) -> Result<String> {
@@ -64,6 +64,7 @@ async fn a_followed_feed_is_served_as_rss_with_playable_enclosures() -> Result<(
         response.headers()["content-type"],
         "application/rss+xml; charset=utf-8"
     );
+    assert_eq!(response.headers()["content-location"], rss_url.as_str());
     let rss = response.text().await?;
     assert!(rss.contains("<title>A test podcast</title>"), "{rss}");
     assert!(rss.contains("<title>Episode 1</title>"), "{rss}");
@@ -243,5 +244,57 @@ async fn feeds_are_followed_and_unfollowed_over_the_api_and_remembered() -> Resu
         reopened.followed_feed_ids().is_empty(),
         "the unfollow was saved"
     );
+    Ok(())
+}
+
+/// An application serving blobs apart from the other routes, as the desktop app does: the RSS,
+/// from one server, points its files at the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn blobs_served_apart_are_linked_under_the_blob_origin() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let writer = writer_with_an_episode(bootstrap).await?;
+    let storage = tempfile::tempdir()?;
+    let aggregator = Arc::new(
+        Aggregator::open(
+            storage.path(),
+            Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap)).await?,
+            AggregatorOptions::default(),
+        )
+        .await?,
+    );
+    assert!(aggregator.follow(&writer.feed_id())?);
+
+    let blob_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let blob_origin = format!("http://{}/some-prefix", blob_listener.local_addr()?);
+    let blobs = axum::Router::new().nest(
+        "/some-prefix",
+        blob_routes(aggregator.clone(), ServeOptions::default()),
+    );
+    tokio::spawn(async move { axum::serve(blob_listener, blobs).await.unwrap() });
+    let options = ServeOptions {
+        blob_origin: Some(blob_origin.clone()),
+        ..ServeOptions::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let routes = feed_routes(aggregator, options);
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+    let rss = reqwest::get(format!("{origin}/feeds/{}/rss.xml", writer.feed_id()))
+        .await?
+        .text()
+        .await?;
+    let enclosure = first_attribute(&rss, "<enclosure url=\"");
+    assert_eq!(
+        enclosure,
+        format!(
+            "{blob_origin}/feeds/{}/blobs/{}",
+            writer.feed_id(),
+            BlobKey::of_blob(&patterned_bytes(ENCLOSURE_BYTES))
+        )
+    );
+    let episode = reqwest::get(enclosure).await?;
+    assert_eq!(episode.status(), 200);
+    assert_eq!(episode.bytes().await?, patterned_bytes(ENCLOSURE_BYTES));
     Ok(())
 }

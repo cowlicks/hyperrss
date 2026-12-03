@@ -80,7 +80,7 @@ summary { cursor: pointer; color: var(--muted-text); font-size: 0.875rem; }
   display: flex; gap: 1rem; align-items: flex-start; margin-top: 1rem; padding: 1rem;
   background: var(--card-background); border: 1px solid var(--border); border-radius: 0.6rem;
 }
-.feed-row > div { flex: 1; min-width: 0; }
+.feed-row-details { flex: 1; min-width: 0; }
 .feed-row-artwork { width: 4.5rem; height: 4.5rem; object-fit: cover; border-radius: 0.4rem; flex: none; }
 .feed-row-artwork.placeholder { background: var(--border); }
 .feed-state::before { content: "● "; }

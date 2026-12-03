@@ -14,23 +14,26 @@
 //! aggregator's routes ([`feed_routes`]) own `/feeds/` and `/api/`; the reader only talks to them
 //! over HTTP, the way any client would, and never reaches into the aggregator.
 //!
-//! Kept thin on purpose. In a Tauri app the page stays as it is and `/reader/feed` becomes a
-//! command returning the same [`FeedView`](crate::FeedView).
+//! In the app, `/reader/feed?feed_id=` reads the feed's RSS by calling the aggregator's routes
+//! in-process, as a request that never touches the network, so the app works the same whether its
+//! routes are served over HTTP or through a webview's custom scheme (`hyperrss-desktop`).
 
 use std::sync::Arc;
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, Request, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use hyperrss_aggregator::Aggregator;
 use hyperrss_aggregator_http::{ServeOptions, feed_routes};
 use serde::{Deserialize, Serialize};
+use tower::ServiceExt;
 
-use crate::{ReaderError, fetch_feed};
+use crate::{ReaderError, fetch_feed, parse_feed};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
@@ -45,7 +48,10 @@ pub enum ReaderMode {
         feed_url: String,
     },
     /// The feeds an [`Aggregator`] in the same process follows, served by its routes.
-    FollowedFeeds,
+    FollowedFeeds {
+        /// The aggregator's [`feed_routes`], which `/reader/feed` reads feeds from.
+        aggregator_routes: Router,
+    },
 }
 
 /// What the reader's routes read.
@@ -75,8 +81,8 @@ struct ReaderConfig {
 /// The query of `GET /reader/feed`.
 #[derive(Debug, Deserialize)]
 struct FeedQuery {
-    /// The feed to fetch. Optional when showing one feed, which is the default.
-    url: Option<String>,
+    /// In the app, the id of the followed feed to show. Ignored when showing one feed.
+    feed_id: Option<String>,
 }
 
 /// The reader's own routes, for `state`. Serve them with `axum::serve`; for the app, use
@@ -107,11 +113,14 @@ pub fn app_router(
     serve_options: ServeOptions,
     http_client: reqwest::Client,
 ) -> Router {
+    let aggregator_routes = feed_routes(aggregator, serve_options);
     let reader = router(ReaderState {
-        mode: ReaderMode::FollowedFeeds,
+        mode: ReaderMode::FollowedFeeds {
+            aggregator_routes: aggregator_routes.clone(),
+        },
         http_client,
     });
-    reader.merge(feed_routes(aggregator, serve_options))
+    reader.merge(aggregator_routes)
 }
 
 async fn static_file(content_type: &'static str, body: &'static str) -> Response {
@@ -120,43 +129,108 @@ async fn static_file(content_type: &'static str, body: &'static str) -> Response
 
 async fn reader_config(State(state): State<Arc<ReaderState>>) -> Json<ReaderConfig> {
     Json(ReaderConfig {
-        follows_feeds: matches!(state.mode, ReaderMode::FollowedFeeds),
+        follows_feeds: matches!(state.mode, ReaderMode::FollowedFeeds { .. }),
     })
 }
 
-/// The feed at `?url=`, or when showing one feed and no `url` is given, that feed. Fetched afresh
-/// on every request, so reloading the page shows new items. A feed that cannot be fetched or
-/// parsed is `502 Bad Gateway` with a [`FeedErrorBody`]; no feed to fetch is `400 Bad Request`.
+/// When showing one feed, that feed, fetched afresh on every request, so reloading the page shows
+/// new items. In the app, the followed feed `?feed_id=`, read from the aggregator's RSS for it.
+///
+/// A feed that cannot be fetched or parsed is `502 Bad Gateway` with a [`FeedErrorBody`]; in the
+/// app, an error from the aggregator keeps its status. No feed id in the app is `400 Bad Request`.
 async fn reader_feed(
     State(state): State<Arc<ReaderState>>,
     Query(query): Query<FeedQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    let feed_url = match (query.url, &state.mode) {
-        (Some(url), _) => url,
-        (None, ReaderMode::OneFeed { feed_url }) => feed_url.clone(),
-        (None, ReaderMode::FollowedFeeds) => {
-            let body = FeedErrorBody {
-                feed_url: None,
-                error: "no feed: give its URL as ?url=".to_string(),
-            };
-            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    match &state.mode {
+        ReaderMode::OneFeed { feed_url } => match fetch_feed(&state.http_client, feed_url).await {
+            Ok(feed) => Json(feed).into_response(),
+            Err(error) => {
+                tracing::warn!(%feed_url, %error, "could not read the feed");
+                let status = match error {
+                    ReaderError::HttpClient(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                feed_error(status, Some(feed_url.clone()), error_with_sources(&error))
+            }
+        },
+        ReaderMode::FollowedFeeds { aggregator_routes } => match query.feed_id {
+            Some(feed_id) => read_followed_feed(aggregator_routes, &feed_id, &headers).await,
+            None => feed_error(
+                StatusCode::BAD_REQUEST,
+                None,
+                "no feed: give its id as ?feed_id=".to_string(),
+            ),
+        },
+    }
+}
+
+/// The followed feed `feed_id`, read by calling `aggregator_routes` for its RSS in-process. The
+/// request carries the page's `Host`, so the feed's URLs point where the page's do.
+async fn read_followed_feed(
+    aggregator_routes: &Router,
+    feed_id: &str,
+    page_headers: &HeaderMap,
+) -> Response {
+    // A feed id is base64url, so it can't change the path it is put into.
+    if feed_id.is_empty()
+        || !feed_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return feed_error(
+            StatusCode::BAD_REQUEST,
+            None,
+            format!("{feed_id:?} is not a feed id"),
+        );
+    }
+    let mut request = Request::get(format!("/feeds/{feed_id}/rss.xml"));
+    if let Some(host) = page_headers.get(header::HOST) {
+        request = request.header(header::HOST, host);
+    }
+    let request = request
+        .body(Body::empty())
+        .expect("a GET with a checked path is a valid request");
+    let response = aggregator_routes
+        .clone()
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|infallible| match infallible {});
+    let status = response.status();
+    let feed_url = response
+        .headers()
+        .get(header::CONTENT_LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+        Ok(body) => body,
+        Err(error) => {
+            return feed_error(
+                StatusCode::BAD_GATEWAY,
+                Some(feed_url),
+                format!("could not read the feed's RSS: {error}"),
+            );
         }
     };
-    match fetch_feed(&state.http_client, &feed_url).await {
-        Ok(feed) => Json(feed).into_response(),
-        Err(error) => {
-            tracing::warn!(%feed_url, %error, "could not read the feed");
-            let status = match error {
-                ReaderError::HttpClient(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            let body = FeedErrorBody {
-                feed_url: Some(feed_url),
-                error: error_with_sources(&error),
-            };
-            (status, Json(body)).into_response()
-        }
+    if !status.is_success() {
+        let error = String::from_utf8_lossy(&body).into_owned();
+        tracing::warn!(%feed_id, %status, %error, "the aggregator could not serve the feed");
+        return feed_error(status, Some(feed_url), error);
     }
+    match parse_feed(&body, &feed_url) {
+        Ok(feed) => Json(feed).into_response(),
+        Err(error) => feed_error(
+            StatusCode::BAD_GATEWAY,
+            Some(feed_url),
+            error_with_sources(&error),
+        ),
+    }
+}
+
+fn feed_error(status: StatusCode, feed_url: Option<String>, error: String) -> Response {
+    (status, Json(FeedErrorBody { feed_url, error })).into_response()
 }
 
 /// `error` and each of its sources, joined, since `reqwest`'s top-level message rarely says why.

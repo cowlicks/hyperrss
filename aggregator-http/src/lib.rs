@@ -8,7 +8,8 @@
 //! the peer-to-peer network with HTTP Range support, so players can seek:
 //!
 //! - `GET /`: the followed feeds and their RSS URLs, as plain text. Only in [`router`].
-//! - `GET /feeds/{feed_id}/rss.xml`: a feed as RSS 2.0 ([`rss_document`]).
+//! - `GET /feeds/{feed_id}/rss.xml`: a feed as RSS 2.0 ([`rss_document`]), with its own URL as
+//!   `Content-Location`.
 //! - `GET /feeds/{feed_id}/blobs/{blob_key}`: a file's bytes, by its blob key (its SHA-256). The
 //!   feed stores blob references, `hyperrss-blob:<blob_key>`, which the RSS document turns into
 //!   these URLs. What is at one of these URLs never changes.
@@ -29,7 +30,8 @@
 //! Keep it on a loopback address (the binary's default) unless that is acceptable.
 //!
 //! URLs in RSS documents and the JSON API are built from the request's `Host`, so they point back
-//! at whatever address the client used.
+//! at whatever address the client used, unless [`ServeOptions::origin`] fixes the origin (for an
+//! application serving these routes without HTTP, such as through a webview's custom scheme).
 //!
 //! # Embedding
 //!
@@ -70,6 +72,15 @@ pub struct ServeOptions {
     pub block_timeout: Duration,
     /// The most items an RSS document holds, the newest ones. Defaults to 100.
     pub rss_item_limit: usize,
+    /// The scheme and authority every URL in a response starts with, such as
+    /// `hyperrss://localhost`, without a trailing slash. `None`, the default, uses
+    /// `http://{Host}`, from the request.
+    pub origin: Option<String>,
+    /// What blob URLs start with in place of the origin, such as `http://127.0.0.1:8080/secret`,
+    /// without a trailing slash: for an application that serves [`blob_routes`] somewhere of their
+    /// own (under that prefix), as a desktop app does because a webview plays media only over HTTP.
+    /// `None`, the default, uses the origin.
+    pub blob_origin: Option<String>,
 }
 
 impl Default for ServeOptions {
@@ -78,6 +89,8 @@ impl Default for ServeOptions {
             request_timeout: Duration::from_secs(60),
             block_timeout: Duration::from_secs(60),
             rss_item_limit: 100,
+            origin: None,
+            blob_origin: None,
         }
     }
 }
@@ -114,24 +127,49 @@ pub fn feed_routes(aggregator: Arc<Aggregator>, options: ServeOptions) -> Router
     })
 }
 
-fn feed_routes_with_state(state: ServeState) -> Router {
+/// Only `GET /feeds/{feed_id}/blobs/{blob_key}`, for an application that serves blobs apart from
+/// the other routes (see [`ServeOptions::blob_origin`]). Also part of [`feed_routes`].
+pub fn blob_routes(aggregator: Arc<Aggregator>, options: ServeOptions) -> Router {
+    blob_routes_with_state(ServeState {
+        aggregator,
+        options: Arc::new(options),
+    })
+}
+
+fn blob_routes_with_state(state: ServeState) -> Router {
     Router::new()
-        .route("/feeds/{feed_id}/rss.xml", get(feed_rss))
         .route("/feeds/{feed_id}/blobs/{blob_key}", get(blob))
-        .route("/api/feeds", get(api_feed_statuses).post(api_follow))
-        .route("/api/feeds/{feed_id}", delete(api_unfollow))
-        .route("/api/refresh", post(api_refresh))
         .with_state(state)
 }
 
-/// The URL of a feed's directory on this server: its RSS document and files are under it.
-fn feed_base_url(headers: &HeaderMap, feed_id: &str) -> String {
-    format!("{}/feeds/{feed_id}", origin(headers))
+fn feed_routes_with_state(state: ServeState) -> Router {
+    Router::new()
+        .route("/feeds/{feed_id}/rss.xml", get(feed_rss))
+        .route("/api/feeds", get(api_feed_statuses).post(api_follow))
+        .route("/api/feeds/{feed_id}", delete(api_unfollow))
+        .route("/api/refresh", post(api_refresh))
+        .with_state(state.clone())
+        .merge(blob_routes_with_state(state))
 }
 
-/// The URL a feed's blob is served at, under [`feed_base_url`].
-fn blob_url(feed_base_url: &str, blob_key: &BlobKey) -> String {
-    format!("{feed_base_url}/blobs/{blob_key}")
+/// The URL of a feed's directory on this server: its RSS document and files are under it.
+fn feed_base_url(options: &ServeOptions, headers: &HeaderMap, feed_id: &str) -> String {
+    format!("{}/feeds/{feed_id}", origin(options, headers))
+}
+
+/// The URL a feed's blob is served at: under [`ServeOptions::blob_origin`] if set, otherwise
+/// under [`feed_base_url`].
+fn blob_url(
+    options: &ServeOptions,
+    headers: &HeaderMap,
+    feed_id: &str,
+    blob_key: &BlobKey,
+) -> String {
+    let blob_origin = match &options.blob_origin {
+        Some(blob_origin) => blob_origin.clone(),
+        None => origin(options, headers),
+    };
+    format!("{blob_origin}/feeds/{feed_id}/blobs/{blob_key}")
 }
 
 /// A failed request: a status and a plain-text explanation.
@@ -193,9 +231,12 @@ async fn within<T>(
         })
 }
 
-/// `http://{host}`, from the request's `Host` header, so the URLs in an RSS document point back
-/// at whatever address the client reached the aggregator on.
-fn origin(headers: &HeaderMap) -> String {
+/// [`ServeOptions::origin`], or else `http://{host}` from the request's `Host` header, so the URLs
+/// in an RSS document point back at whatever address the client reached the aggregator on.
+fn origin(options: &ServeOptions, headers: &HeaderMap) -> String {
+    if let Some(origin) = &options.origin {
+        return origin.clone();
+    }
     let host = headers
         .get(header::HOST)
         .and_then(|host| host.to_str().ok())
@@ -206,7 +247,10 @@ fn origin(headers: &HeaderMap) -> String {
 async fn index(State(state): State<ServeState>, headers: HeaderMap) -> String {
     let mut text = String::from("Followed feeds, as RSS:\n\n");
     for feed_id in state.aggregator.followed_feed_ids() {
-        text.push_str(&format!("{}/rss.xml\n", feed_base_url(&headers, &feed_id)));
+        text.push_str(&format!(
+            "{}/rss.xml\n",
+            feed_base_url(&state.options, &headers, &feed_id)
+        ));
     }
     text
 }
@@ -223,18 +267,19 @@ struct FeedStatusResponse {
 }
 
 fn feed_status_responses(
+    options: &ServeOptions,
     headers: &HeaderMap,
     statuses: Vec<FeedStatus>,
 ) -> Vec<FeedStatusResponse> {
     statuses
         .into_iter()
         .map(|status| {
-            let feed_base = feed_base_url(headers, &status.feed_id);
+            let feed_base = feed_base_url(options, headers, &status.feed_id);
             let image_url = status
                 .summary
                 .as_ref()
                 .and_then(|summary| summary.image.as_ref())
-                .map(|image| blob_url(&feed_base, image));
+                .map(|image| blob_url(options, headers, &status.feed_id, image));
             FeedStatusResponse {
                 rss_url: format!("{feed_base}/rss.xml"),
                 image_url,
@@ -250,6 +295,7 @@ async fn api_feed_statuses(
     headers: HeaderMap,
 ) -> Json<Vec<FeedStatusResponse>> {
     Json(feed_status_responses(
+        &state.options,
         &headers,
         state.aggregator.feed_statuses().await,
     ))
@@ -261,6 +307,7 @@ async fn api_refresh(
     headers: HeaderMap,
 ) -> Json<Vec<FeedStatusResponse>> {
     Json(feed_status_responses(
+        &state.options,
         &headers,
         state.aggregator.refresh_all().await,
     ))
@@ -315,15 +362,20 @@ async fn feed_rss(
     let peer = state.aggregator.feed(&feed_id).await?;
     // So episodes published since the last request show up.
     state.aggregator.update_feed(&feed_id, &peer).await;
-    let feed_base = feed_base_url(&headers, &feed_id);
+    let feed_base = feed_base_url(&state.options, &headers, &feed_id);
     let feed_url = format!("{feed_base}/rss.xml");
-    let blob_url_for = |blob_key: &BlobKey| blob_url(&feed_base, blob_key);
+    let blob_url_for = |blob_key: &BlobKey| blob_url(&state.options, &headers, &feed_id, blob_key);
     let xml = within(state.options.request_timeout, "reading the feed", async {
         Ok(rss_document(&peer, &feed_url, state.options.rss_item_limit, blob_url_for).await?)
     })
     .await?;
+    // Says the document's own URL, which a client that reached these routes without HTTP (see
+    // `ServeOptions::origin`) has no other way to learn.
     Ok((
-        [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "application/rss+xml; charset=utf-8"),
+            (header::CONTENT_LOCATION, feed_url.as_str()),
+        ],
         xml,
     )
         .into_response())

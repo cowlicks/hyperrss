@@ -1,17 +1,16 @@
 // Two views, chosen by the URL's hash:
 // - #/ : the list of followed feeds (the app), from the aggregator's JSON API (/api/...).
-// - #/feed/<feed id> : one feed's items, from /reader/feed, fetching the aggregator's RSS for it.
+// - #/feed/<feed id> : one feed's items, from /reader/feed, which reads the aggregator's RSS for it.
 // When the reader shows one feed (no aggregator), only the feed view exists.
 //
 // Feed text is only ever inserted as text (textContent), never as HTML; item HTML goes into a
 // sandboxed iframe (see renderItemHtml).
 "use strict";
 
-// The one place the page gets a feed's items. In a Tauri app this becomes
-// `window.__TAURI__.core.invoke("fetch_feed", { url })`, returning the same FeedView.
-// `feedUrl` of null means the reader's one feed.
-async function loadFeed(feedUrl) {
-  const query = feedUrl == null ? "" : `?url=${encodeURIComponent(feedUrl)}`;
+// The one place the page gets a feed's items, as a FeedView. `feedId` is a followed feed's id in the
+// app, or null for the reader's one feed.
+async function loadFeed(feedId) {
+  const query = feedId == null ? "" : `?feed_id=${encodeURIComponent(feedId)}`;
   const response = await fetch(`/reader/feed${query}`, { cache: "no-store" });
   const body = await response.json();
   if (!response.ok) {
@@ -79,14 +78,16 @@ function renderItemHtml(html, baseUrl) {
   frame.srcdoc =
     `<!doctype html><meta charset="utf-8">` +
     `<base href="${escapeAttribute(baseUrl)}" target="_blank">` +
-    `<style>html{color-scheme:light dark}body{margin:0;font:15px/1.5 system-ui,sans-serif;` +
+    `<style>html{color-scheme:light dark}body{margin:0;display:flow-root;font:15px/1.5 system-ui,sans-serif;` +
     `overflow-wrap:anywhere}img,video,iframe{max-width:100%;height:auto}</style>` +
     html;
   frame.addEventListener("load", () => {
     const body = frame.contentDocument && frame.contentDocument.body;
     if (!body) return;
+    // The body's own height: the document's is never less than the frame's, so it can't shrink
+    // a frame to short content. flow-root keeps its children's margins inside it.
     const resize = () => {
-      frame.style.height = `${frame.contentDocument.documentElement.scrollHeight}px`;
+      frame.style.height = `${Math.ceil(body.getBoundingClientRect().height)}px`;
     };
     resize();
     // Images load after the frame does and change its height.
@@ -169,19 +170,19 @@ function renderFeed(feed) {
   document.getElementById("feed-items").replaceChildren(...feed.items.map((item) => renderItem(item, feed.feed_url)));
 }
 
-// The feed view. `feedUrl` of null means the reader's one feed.
-let shownFeedUrl = null;
+// The feed view. `feedId` of null means the reader's one feed.
+let shownFeedId = null;
 
-async function showFeed(feedUrl) {
-  shownFeedUrl = feedUrl;
+async function showFeed(feedId) {
+  shownFeedId = feedId;
   const errorBox = document.getElementById("feed-error");
   try {
-    const feed = await loadFeed(feedUrl);
-    if (feedUrl !== shownFeedUrl) return; // The user moved on while it loaded.
+    const feed = await loadFeed(feedId);
+    if (feedId !== shownFeedId) return; // The user moved on while it loaded.
     renderFeed(feed);
     errorBox.hidden = true;
   } catch (error) {
-    if (feedUrl !== shownFeedUrl) return;
+    if (feedId !== shownFeedId) return;
     document.getElementById("feed-title").textContent = "Could not load the feed";
     errorBox.textContent = String(error.message || error);
     errorBox.hidden = false;
@@ -258,7 +259,11 @@ function renderFeedRow(status) {
   const artwork = status.image_url
     ? element("img", { className: "feed-row-artwork", src: status.image_url, alt: "", loading: "lazy" })
     : element("div", { className: "feed-row-artwork placeholder" });
-  return element("li", { className: "feed-row" }, [artwork, element("div", {}, children), unfollowButton]);
+  return element("li", { className: "feed-row" }, [
+    artwork,
+    element("div", { className: "feed-row-details" }, children),
+    unfollowButton,
+  ]);
 }
 
 function renderFeedList(statuses) {
@@ -338,11 +343,11 @@ function route() {
     listView.hidden = true;
     feedView.hidden = false;
     clearFeedView();
-    showFeed(`${window.location.origin}/feeds/${feedMatch[1]}/rss.xml`);
+    showFeed(feedMatch[1]);
   } else {
     feedView.hidden = true;
     listView.hidden = false;
-    shownFeedUrl = undefined;
+    shownFeedId = undefined;
     showFeedList();
   }
 }
@@ -354,7 +359,7 @@ async function start() {
   } catch (error) {
     followsFeeds = false;
   }
-  document.getElementById("reload-button").addEventListener("click", () => showFeed(shownFeedUrl));
+  document.getElementById("reload-button").addEventListener("click", () => showFeed(shownFeedId));
   document.getElementById("refresh-all-button").addEventListener("click", refreshAll);
   document.getElementById("follow-form").addEventListener("submit", follow);
   window.addEventListener("hashchange", route);

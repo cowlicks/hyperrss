@@ -146,29 +146,14 @@ async fn the_page_and_its_script_and_styles_are_served() -> TestResult {
 }
 
 #[tokio::test]
-async fn one_feed_mode_says_so_and_fetches_another_feed_when_asked() -> TestResult {
-    let feed_server = start_feed_server(Arc::new(Mutex::new(podcast_xml(&["first"])))).await;
+async fn one_feed_mode_says_so() -> TestResult {
     let reader = start_reader("http://127.0.0.1:1/unreachable.xml".to_string()).await;
-    let http = reqwest::Client::new();
-
     let config: Value = serde_json::from_str(
-        &http
-            .get(format!("{reader}/reader/config"))
-            .send()
+        &reqwest::get(format!("{reader}/reader/config"))
             .await?
             .text()
             .await?,
     )?;
     assert_eq!(config, serde_json::json!({"follows_feeds": false}));
-
-    let other_feed = format!("{feed_server}/feed.xml");
-    let response = http
-        .get(format!("{reader}/reader/feed"))
-        .query(&[("url", &other_feed)])
-        .send()
-        .await?;
-    assert_eq!(response.status(), 200);
-    let feed: Value = serde_json::from_str(&response.text().await?)?;
-    assert_eq!(feed["feed_url"], other_feed.as_str());
     Ok(())
 }
