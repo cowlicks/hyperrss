@@ -355,13 +355,12 @@ async fn blob(
     })
     .await?;
 
-    let blob_id = entry.id;
-    let length = blob_id.byte_length;
     let content_type = entry
-        .content_type
-        .as_deref()
+        .content_type()
         .and_then(|content_type| HeaderValue::from_str(content_type).ok())
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+    let blob_id = entry.id;
+    let length = blob_id.byte_length;
     let range_header = headers
         .get(header::RANGE)
         .and_then(|range| range.to_str().ok());

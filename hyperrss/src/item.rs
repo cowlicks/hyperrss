@@ -1,7 +1,7 @@
-//! The general shape of a feed and its items.
+//! The general shape of a feed, its items and its blobs.
 //!
-//! A [`Feed`](crate::Feed) and each [`FeedItem`] describe themselves with a [`Metadata`], whose
-//! [`Kind`] says what they are and how to read their data. Nothing here is specific to any kind of
+//! A [`Feed`](crate::Feed), each [`FeedItem`] and each blob describe themselves with a
+//! [`Metadata`], whose [`Kind`] says what they are and how to read their data. Nothing here is specific to any kind of
 //! content: a `Kind` decides what "author" or "published" mean, or whether they exist at all, so
 //! that a feed of podcasts and a feed of something nobody has thought of yet look the same here.
 //!
@@ -13,6 +13,8 @@
 //! useful with kinds it doesn't know:
 //!
 //! - `metadata.data.title`: a string, the human readable title.
+//! - `metadata.data.content_type`: a string, a blob's MIME type, in a blob's metadata (see
+//!   [`BlobEntry::content_type`](crate::BlobEntry::content_type)).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,7 +41,7 @@ impl Kind {
     }
 }
 
-/// Describes a feed or item.
+/// Describes a feed, an item or a blob.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
     /// What this describes. Decides the shape of [`Metadata::data`].

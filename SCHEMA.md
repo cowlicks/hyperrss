@@ -15,7 +15,7 @@ titles needs layers 1 to 4, and a podcast player also needs the kinds it plays.
 
 | Layer | Defines | Implemented in | Versioned by |
 |---|---|---|---|
-| 5. Kinds | specific feed kinds and item kinds, and which item kinds each feed kind holds | `hyperrss-import`, and anyone else | each kind's own `kind.version` |
+| 5. Kinds | specific feed, item and blob kinds, and which item and blob kinds each feed kind holds | `hyperrss-import`, and anyone else | each kind's own `kind.version` |
 | 4. Feed model | feeds, items, `metadata: { kind, data }`, shared conventions | `hyperrss/src/item.rs` | the schema version |
 | 3. Core contents | the `keys` entry, the feed's namespaces, key shapes and order, blob ids | `Feed`, `KeyedBlobs`, `Peer` | the schema version |
 | 2. Core types | what each core is: a JSON-block Hypercore, two Hyperbees, Hyperblobs | the `hypercore`, `hyperbee` and `hyperblobs` crates | their own formats, not defined here |
@@ -137,27 +137,29 @@ an unlisted item rather than a dangling entry. An item key appears at most once 
 ### The `blob_keys` Hyperbee
 
 No namespaces. A key is a **blob key**: the lowercase hex SHA-256 of the blob's bytes, as its 64
-ASCII characters. Its value says where the blob is in the `blobs` core and what type of file it is,
-as JSON:
+ASCII characters. Its value says where the blob is in the `blobs` core and what it is, as JSON:
 
 ```json
 {
   "id": { "byteOffset": 0, "blockOffset": 0, "blockLength": 3, "byteLength": 131072 },
-  "content_type": "audio/mpeg"
+  "metadata": { "kind": { "name": "hyperrss/file", "version": 1 }, "data": { "content_type": "audio/mpeg" } }
 }
 ```
 
 - `id`: the blob id. `blockOffset` and `blockLength` say which blocks of `blobs` hold the blob,
   `byteLength` is its size, and `byteOffset` is the number of `blobs` bytes before it.
-- `content_type`: string, optional. The blob's MIME type.
+- `metadata`: optional. A metadata object (layer 4) describing the blob, whose kind is a blob kind.
+  It describes the bytes alone, such as their type, never how a feed uses them (below).
 
 The blob id is the one place the schema's field names are not snake_case: it is stored exactly as
 the hyperblobs crate serializes its `PutBlob`, which uses JS Hyperblobs' camelCase field names.
 
 **A key is never rebound.** Writers only add a key that is not there yet, so the same bytes are
-stored once, and whatever content type they were first stored with is the one they keep. Readers can
+stored once, and whatever metadata they were first stored with is the one they keep. Readers can
 therefore cache an entry for good once they have read it, and can check a blob's bytes against its
-key.
+key. It is also why a blob's metadata holds only what is true of its bytes: two items using the same
+file share one entry, so anything about a particular use of it (a caption, alt text, "this is the
+episode's artwork") belongs in the item that refers to it.
 
 ## Layer 4: feed model
 
@@ -183,7 +185,8 @@ An item, the value in the `key` namespace:
 
 ### Metadata
 
-A metadata object, used for both items and the feed (the `metadata/feed` value):
+A metadata object, used for items, the feed (the `metadata/feed` value) and blobs (the `metadata`
+in a `blob_keys` value):
 
 ```json
 { "kind": { "name": "hyperrss/rss-feed", "version": 1 }, "data": { "title": "..." } }
@@ -198,15 +201,17 @@ A metadata object, used for both items and the feed (the `metadata/feed` value):
 
 ### Kinds
 
-A kind has one of two roles, and every kind is defined for exactly one of them:
+A kind has one of three roles, and every kind is defined for exactly one of them:
 
 - A **feed kind** is the kind in the feed's metadata (`metadata/feed`). It decides the shape of
   that metadata's `data`, and names the item kinds its feeds hold.
 - An **item kind** is the kind in an item's `metadata`. It decides the shape of the item's
   `metadata.data` and `data`.
+- A **blob kind** is the kind in a blob's `metadata`. It decides the shape of that `metadata.data`.
 
-A feed kind is never used for an item, nor an item kind for a feed. A feed kind may name several
-item kinds, and several feed kinds may name the same item kind.
+A kind is never used in another role than its own. A feed kind may name several item and blob kinds,
+and several feed kinds may name the same item or blob kind. Writers store only blobs of the blob
+kinds the feed's kind names; readers cope with others as they do with items.
 
 **Which items a feed holds.** Writers append only items of the item kinds the feed's kind names.
 Readers must still cope with other items, for example from a feed written by a newer version of its
@@ -235,6 +240,8 @@ A kind may define its data however it likes. Following these lets a client do so
 with kinds it does not know:
 
 - `metadata.data.title`: a string, the human readable title of the feed or item.
+- `metadata.data.content_type`: a string, a blob's MIME type. A client serving a blob over HTTP
+  uses it as the `Content-Type`, whatever the blob's kind.
 - Field names in a kind's data are snake_case, as in the rest of this schema.
 
 - A **blob reference** is the string `hyperrss-blob:` followed by a blob key (layer 3), such as
@@ -249,8 +256,8 @@ New shared conventions are added here.
 
 Builds on layer 4. Each kind below is defined by whoever is named in its `kind.name` prefix, and is
 versioned on its own. This section lists the kinds defined so far, feed kinds first; defining a new
-one does not require changing anything above. A feed kind's entry says which item kinds it holds,
-and an item kind's entry says which feed kinds use it.
+one does not require changing anything above. A feed kind's entry says which item and blob kinds it
+holds, and an item or blob kind's entry says which feed kinds use it.
 
 ### Feed kinds
 
@@ -258,7 +265,7 @@ and an item kind's entry says which feed kinds use it.
 
 A feed mirrored from an RSS or Atom feed by `hyperrss-import`.
 
-**Item kinds:** `hyperrss/rss-item`.
+**Item kinds:** `hyperrss/rss-item`. **Blob kinds:** `hyperrss/file`.
 
 `metadata.data`:
 
@@ -314,10 +321,25 @@ hex SHA-256 of length-prefixed parts: of the entry's link and title, failing tha
 and the entry's title, failing that of its summary, content, published date and enclosure URLs.
 Importers use it to tell which entries are already in the feed. Other readers can ignore it.
 
+### Blob kinds
+
+#### `hyperrss/file`, version 1
+
+A file: any blob whose only description is its type. `hyperrss-import` stores every file this way:
+enclosures, images, and media embedded in item HTML.
+
+**Used by feed kinds:** `hyperrss/rss-feed`.
+
+`metadata.data`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `content_type` | string, optional | the file's MIME type (the `content_type` convention): for an enclosure, the type its source feed declared, otherwise the one its server sent |
+
 ## Differences from JS hyper-rss
 
 Layers 1 and 2 match JS hyper-rss. Layer 3 does not. Its `blob_keys` values were JS's blob ids
-until 2026-12-01, and now hold the blob id inside an object with the content type; JS keyed blobs
+until 2026-12-01, and now hold the blob id inside an object with the blob's metadata; JS keyed blobs
 by `<sha256>.<extension>`, where the key is now the bare hash. The `keys` entry has JS's structure but a snake_case field name
 (`blob_keys`, where JS writes `blobKeys`), chosen on 2026-11-27 to follow the schema's convention.
 And the `feed` Hyperbee differs entirely: JS stored `rss-parser`'s item objects keyed by `guid`, with
@@ -327,6 +349,12 @@ on purpose on 2026-11-07, in favour of layers 4 and 5, which are not tied to RSS
 ## Changes
 
 Each entry names the layers it touches.
+
+- 2026-12-03 (layers 3 to 5): a `blob_keys` value's `content_type` is replaced by an optional
+  `metadata`, a layer 4 metadata object, so blobs are described by kind the way feeds and items
+  are. Layer 4: a third kind role, blob kinds, and the `content_type` convention. Layer 5: the blob
+  kind `hyperrss/file`, holding `content_type`, named by `hyperrss/rss-feed`. Kinds stay at version
+  1; feeds written before this must be imported again.
 
 - 2026-12-01 (layers 3 to 5): files are referred to by content. Layer 3: a blob key is the hex
   SHA-256 of the blob, never rebound, and its value is `{ id, content_type }` rather than the bare

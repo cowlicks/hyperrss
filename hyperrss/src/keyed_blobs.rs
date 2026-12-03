@@ -1,7 +1,7 @@
 //! Port of [`KeyedBlobs`] from `js/hyper-rss/peer/src/blobs.js`.
 //!
 //! Pairs a `blob_keys` [`Hyperbee`] (an index mapping a [`BlobKey`] to a [`BlobEntry`]: the
-//! [`PutBlob`] id and the content type) with a `blobs` [`Hyperblobs`] (the raw, block-chunked byte
+//! [`PutBlob`] id and the blob's [`Metadata`]) with a `blobs` [`Hyperblobs`] (the raw, block-chunked byte
 //! storage the id points into). `blob_keys` never holds blob bytes, only what is needed to locate
 //! and serve them.
 //!
@@ -23,7 +23,7 @@ use hypercore::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::BlobKey;
+use crate::{BlobKey, Metadata};
 
 /// Errors produced by [`KeyedBlobs`].
 #[derive(Error, Debug)]
@@ -49,16 +49,27 @@ pub enum KeyedBlobsError {
     InvalidStoredKey(Vec<u8>),
 }
 
-/// The value stored under a [`BlobKey`] in `blob_keys`: where the blob is in `blobs`, and what type
-/// of file it is.
+/// The value stored under a [`BlobKey`] in `blob_keys`: where the blob is in `blobs`, and what it
+/// is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlobEntry {
     /// Where the blob's bytes are in `blobs`. Its `byte_length` is the blob's size. Stored in
     /// `PutBlob`'s own camelCase serialization, matching JS Hyperblobs: the one exception to
     /// snake_case in hrss's schema.
     pub id: PutBlob,
-    /// The blob's MIME type, as whoever stored it first was told. `None` if they were not told.
-    pub content_type: Option<String>,
+    /// What the blob is, in the shape of its blob kind. Describes only the bytes (their type, for
+    /// example), never how a feed uses them: the same bytes are one entry however many items refer
+    /// to them, and the first metadata they are stored with is the one they keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Metadata>,
+}
+
+impl BlobEntry {
+    /// The blob's MIME type, by the `content_type` convention (`metadata.data.content_type`), which
+    /// any blob kind may follow. `None` if the entry has none.
+    pub fn content_type(&self) -> Option<&str> {
+        self.metadata.as_ref()?.data.get("content_type")?.as_str()
+    }
 }
 
 /// What [`KeyedBlobs::put`] did.
@@ -67,7 +78,7 @@ pub struct BlobPutOutcome {
     /// The blob's key.
     pub blob_key: BlobKey,
     /// `false` if the store already held these bytes, in which case nothing was written and the
-    /// content type it was stored with first is kept.
+    /// metadata it was stored with first is kept.
     pub newly_stored: bool,
 }
 
@@ -123,12 +134,12 @@ impl KeyedBlobs {
         serde_json::from_slice(&bytes).map_err(|e| KeyedBlobsError::Decode(key.clone(), e))
     }
 
-    /// Store `blob` under its [`BlobKey`] with its `content_type`, unless the store already holds
-    /// these bytes. The first content type a blob is stored with is the one it keeps.
+    /// Store `blob` under its [`BlobKey`] with its `metadata`, unless the store already holds these
+    /// bytes. The first metadata a blob is stored with is the one it keeps.
     pub async fn put(
         &self,
         blob: &[u8],
-        content_type: Option<&str>,
+        metadata: Option<Metadata>,
     ) -> Result<BlobPutOutcome, KeyedBlobsError> {
         let blob_key = BlobKey::of_blob(blob);
         if self.keys.get(blob_key.as_str().as_bytes()).await?.is_some() {
@@ -139,7 +150,7 @@ impl KeyedBlobs {
         }
         let entry = BlobEntry {
             id: self.blobs.put(blob, &PutOptions::default()).await?,
-            content_type: content_type.map(ToString::to_string),
+            metadata,
         };
         let entry_bytes = serde_json::to_vec(&entry).expect("a BlobEntry always serializes");
         self.keys
@@ -546,10 +557,12 @@ mod test {
 
     /// This is the stored format (`SCHEMA.md`, layer 3), so changing it breaks every existing feed.
     #[tokio::test]
-    async fn a_blob_is_stored_under_its_sha256_with_its_id_and_content_type()
+    async fn a_blob_is_stored_under_its_sha256_with_its_id_and_metadata()
     -> Result<(), KeyedBlobsError> {
         let keyed_blobs = new_keyed_blobs().await;
-        let outcome = keyed_blobs.put(b"some bytes", Some("text/plain")).await?;
+        let outcome = keyed_blobs
+            .put(b"some bytes", Some(file_metadata("text/plain")))
+            .await?;
         let id = keyed_blobs
             .get_entry(&outcome.blob_key)
             .await?
@@ -573,7 +586,10 @@ mod test {
                     "blockLength": id.block_length,
                     "byteLength": 10,
                 },
-                "content_type": "text/plain",
+                "metadata": {
+                    "kind": { "name": "hyperrss/file", "version": 1 },
+                    "data": { "content_type": "text/plain" },
+                },
             })
         );
         Ok(())
@@ -586,6 +602,15 @@ mod test {
             .await?
             .expect("just put")
             .id)
+    }
+
+    /// Metadata of the kind `hyperrss/file` (`SCHEMA.md`, layer 5), defined in `hyperrss-import`,
+    /// which this crate cannot depend on.
+    fn file_metadata(content_type: &str) -> Metadata {
+        Metadata::new(
+            crate::Kind::new("hyperrss/file", 1),
+            serde_json::json!({ "content_type": content_type }),
+        )
     }
 
     async fn new_keyed_blobs() -> KeyedBlobs {
@@ -626,12 +651,15 @@ mod test {
     }
 
     #[tokio::test]
-    async fn the_same_bytes_are_stored_once_with_their_first_content_type() {
+    async fn the_same_bytes_are_stored_once_with_their_first_metadata() {
         let kb = new_keyed_blobs().await;
 
-        let first = kb.put(TEST_BLOB, Some("text/plain")).await.unwrap();
+        let first = kb
+            .put(TEST_BLOB, Some(file_metadata("text/plain")))
+            .await
+            .unwrap();
         let second = kb
-            .put(TEST_BLOB, Some("application/octet-stream"))
+            .put(TEST_BLOB, Some(file_metadata("application/octet-stream")))
             .await
             .unwrap();
 
@@ -643,7 +671,7 @@ mod test {
             std::slice::from_ref(&first.blob_key)
         );
         let entry = kb.get_entry(&first.blob_key).await.unwrap().unwrap();
-        assert_eq!(entry.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(entry.content_type(), Some("text/plain"));
     }
 
     #[tokio::test]

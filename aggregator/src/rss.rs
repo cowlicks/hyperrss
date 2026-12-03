@@ -91,7 +91,7 @@ async fn render_enclosure(
     Ok(Some(RenderEnclosure {
         blob_key: blob_key.clone(),
         byte_length: entry.id.byte_length,
-        content_type: entry.content_type,
+        content_type: entry.content_type().map(ToString::to_string),
     }))
 }
 

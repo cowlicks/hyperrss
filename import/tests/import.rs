@@ -16,8 +16,9 @@ use corestore::Corestore;
 use futures_lite::StreamExt;
 use hyperrss::{BlobKey, FeedItem, Kind, Metadata, Peer};
 use hyperrss_import::{
-    ImportError, ImportOptions, RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND,
-    RSS_ITEM_KIND_VERSION, RssFeedMetadata, RssImporter, RssItemData, RssItemMetadata,
+    FILE_KIND, FILE_KIND_VERSION, FileMetadata, ImportError, ImportOptions, RSS_FEED_KIND,
+    RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata, RssImporter,
+    RssItemData, RssItemMetadata,
 };
 use serde_json::json;
 
@@ -242,7 +243,8 @@ async fn imported_items(peer: &Peer) -> Vec<(String, RssItemData)> {
     items
 }
 
-/// The bytes stored under `blob_key`, and the content type they were stored with.
+/// The bytes stored under `blob_key`, and the content type they were stored with, as a
+/// `hyperrss/file`.
 async fn stored_file(peer: &Peer, blob_key: &BlobKey) -> (Vec<u8>, Option<String>) {
     let entry = peer
         .keyed_blobs()
@@ -251,7 +253,12 @@ async fn stored_file(peer: &Peer, blob_key: &BlobKey) -> (Vec<u8>, Option<String
         .unwrap()
         .expect("the file was stored");
     let bytes = peer.keyed_blobs().get(blob_key).await.unwrap().unwrap();
-    (bytes, entry.content_type)
+    let metadata = entry
+        .metadata
+        .expect("the importer gives every file metadata");
+    assert_eq!(metadata.kind, Kind::new(FILE_KIND, FILE_KIND_VERSION));
+    let file: FileMetadata = serde_json::from_value(metadata.data).unwrap();
+    (bytes, file.content_type)
 }
 
 async fn imported_titles(peer: &Peer) -> Vec<String> {

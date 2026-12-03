@@ -10,8 +10,8 @@ use futures_lite::StreamExt;
 use hyperdht::adht::Dht;
 use hyperrss::{BlobKey, DhtConfig, DiscoveryOptions, FeedItem, Kind, Metadata, Peer, Swarm};
 use hyperrss_import::{
-    RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
-    RssItemData, RssItemMetadata,
+    FileMetadata, RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION,
+    RssFeedMetadata, RssItemData, RssItemMetadata,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -56,10 +56,14 @@ pub async fn writer_of_a_podcast(bootstrap: SocketAddr, podcast_title: &str) -> 
         DiscoveryOptions::default(),
     )
     .await?;
-    let put = async |bytes: &[u8], content_type| -> Result<BlobKey> {
+    let put = async |bytes: &[u8], content_type: &str| -> Result<BlobKey> {
+        let metadata = FileMetadata {
+            content_type: Some(content_type.to_string()),
+        }
+        .into_metadata();
         Ok(writer
             .keyed_blobs()
-            .put(bytes, Some(content_type))
+            .put(bytes, Some(metadata))
             .await?
             .blob_key)
     };

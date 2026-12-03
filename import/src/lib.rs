@@ -11,9 +11,9 @@
 //! In the terms of the schema (`SCHEMA.md` in the hrss repository), the feed is of the feed kind
 //! [`RSS_FEED_KIND`], with an [`RssFeedMetadata`] as its metadata's data, and holds items of the
 //! item kind [`RSS_ITEM_KIND`]: their `metadata.data` is an [`RssItemMetadata`] and their `data` is
-//! an [`RssItemData`]. Every file is stored under its [`BlobKey`], the SHA-256 of its bytes, so the
-//! same file in two entries is stored once, and the feed refers to it by its blob reference,
-//! `hyperrss-blob:<sha256>`.
+//! an [`RssItemData`]. Every file is stored under its [`BlobKey`], the SHA-256 of its bytes, with
+//! metadata of the blob kind [`FILE_KIND`] (a [`FileMetadata`]), so the same file in two entries is
+//! stored once, and the feed refers to it by its blob reference, `hyperrss-blob:<sha256>`.
 //!
 //! # No source URLs
 //!
@@ -87,11 +87,15 @@ use tracing::{debug, info, warn};
 pub const RSS_ITEM_KIND: &str = "hyperrss/rss-item";
 /// The version of [`RSS_ITEM_KIND`] this crate writes, and the newest it reads.
 pub const RSS_ITEM_KIND_VERSION: u32 = 1;
-/// Name of the feed kind an [`RssImporter`] gives its feed. Its feeds hold [`RSS_ITEM_KIND`] items.
-/// See [`RSS_FEED_KIND_VERSION`].
+/// Name of the feed kind an [`RssImporter`] gives its feed. Its feeds hold [`RSS_ITEM_KIND`] items
+/// and [`FILE_KIND`] blobs. See [`RSS_FEED_KIND_VERSION`].
 pub const RSS_FEED_KIND: &str = "hyperrss/rss-feed";
 /// The version of [`RSS_FEED_KIND`] this crate writes, and the newest it reads.
 pub const RSS_FEED_KIND_VERSION: u32 = 1;
+/// Name of the blob kind of every file an [`RssImporter`] stores. See [`FILE_KIND_VERSION`].
+pub const FILE_KIND: &str = "hyperrss/file";
+/// The version of [`FILE_KIND`] this crate writes, and the newest it reads.
+pub const FILE_KIND_VERSION: u32 = 1;
 
 /// Errors produced by [`RssImporter`].
 #[derive(Error, Debug)]
@@ -199,6 +203,24 @@ pub struct RssFeedMetadata {
     /// downloaded.
     #[serde(default)]
     pub image: Option<BlobKey>,
+}
+
+/// The [`Metadata::data`] of a blob, for kind [`FILE_KIND`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMetadata {
+    /// The file's MIME type: the type the source feed declared for an enclosure, otherwise the one
+    /// its server sent. Follows the `metadata.data.content_type` convention.
+    pub content_type: Option<String>,
+}
+
+impl FileMetadata {
+    /// This as a blob's [`Metadata`], of kind [`FILE_KIND`].
+    pub fn into_metadata(self) -> Metadata {
+        Metadata::new(
+            Kind::new(FILE_KIND, FILE_KIND_VERSION),
+            serde_json::to_value(self).expect("a FileMetadata always serializes"),
+        )
+    }
 }
 
 /// The [`Metadata::data`] of an item, for kind [`RSS_ITEM_KIND`].
@@ -510,7 +532,7 @@ impl<'peer> RssImporter<'peer> {
         let outcome = self
             .peer
             .keyed_blobs()
-            .put(bytes, content_type.as_deref())
+            .put(bytes, Some(FileMetadata { content_type }.into_metadata()))
             .await?;
         debug!(
             %url,
