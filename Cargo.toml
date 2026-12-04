@@ -11,6 +11,11 @@ resolver = "3"
 hypercore = { path = "../core" }
 # For debugging dropped connections: unreleased IO error context. Drop once it is released.
 hypercore_handshake = { path = "../handshake" }
+# Ends a replicator when its peer goes away (with the handshake above). Drop once released.
+hypercore-protocol = { path = "../protocol" }
+# A paused replicator's disk read no longer blocks other operations on the file. Drop once
+# released.
+random-access-disk = { path = "../ram/disk" }
 # Same udx as the hyperswarm workspace, which patches in the local checkout.
 udx = { path = "../async-udx" }
 # feed-rs 3.1 plus fixes not yet upstream: MM:SS itunes:duration, and iTunes duration/image kept
