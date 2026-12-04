@@ -1,0 +1,26 @@
+# Real feeds used to test hrss: what import_feeds.sh (and so app.sh) mirrors.
+#
+# One feed per line: <name> <url>, separated by whitespace. <name> names the importer's store
+# (store-<name>) and log, so keep it short and stable: renaming a feed imports it again under a
+# new feed id. '#' starts a comment, on a line of its own or after the URL (with whitespace
+# before it). Blank lines are ignored. To leave a feed out, comment its line.
+
+# Podcast: big MP3 enclosures (30 to 40 MB), episode artwork, durations. The main feed for
+# streaming and seeding (live_check.sh and seeding_demo.sh default to it).
+skeptoid https://feed.skeptoid.com/
+
+# Podcast via SoundCloud, the free episodes of Chapo Trap House: longer episodes (about 70 MB),
+# SoundCloud's own image and duration formats.
+chapo https://feeds.soundcloud.com/users/soundcloud:users:211911700/sounds.rss
+
+# Webcomic: no enclosures, and the comic is an <img> inside each item's HTML, so it exercises
+# media embedded in item HTML. The feed has no artwork of its own.
+xkcd https://xkcd.com/rss.xml
+
+# Blog (the project author's): RSS 2.0, long posts with images and many code blocks in the
+# item HTML, no enclosures.
+cowlicks https://cowlicks.website/rss.xml
+
+# Used by the JS app (js/hyper-rss/peer/src/const.js), but Reddit now answers 404 with an empty
+# "Not Found" Atom feed when not logged in (checked 2026-12-04).
+# reddit https://www.reddit.com/.rss

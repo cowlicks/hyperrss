@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Mirror a few real feeds into hyperrss feeds and keep their importers running: Skeptoid, Chapo
-# Trap House (its free SoundCloud feed) and xkcd, the newest MAX_NEW_ITEMS entries of each. Prints
-# each feed's id, and the command to follow them in the app, then keeps everything running (and
-# re-polling) until Ctrl-C.
+# Mirror the test feeds (scripts/test_feeds.txt) into hyperrss feeds and keep their importers
+# running, the newest MAX_NEW_ITEMS entries of each. Prints each feed's id, and the command to
+# follow them in the app, then keeps everything running (and re-polling) until Ctrl-C.
 #
 # Usage: scripts/import_feeds.sh <out-dir> [debug|release]
 #   MAX_NEW_ITEMS  entries to import per feed on the first run (default 2)
-#   BOOTSTRAP      an existing DHT bootstrap node (host:port) to use instead of starting one here
+#   BOOTSTRAP      an existing DHT bootstrap node (ip:port) to use instead of starting one here,
+#                  such as a public one (see scripts/README.md)
+#   FEEDS_FILE     the feeds to mirror (default scripts/test_feeds.txt)
 #   LIVE_RUST_LOG  RUST_LOG for every process (default "warn")
 #
-# A local bootstrap node is started unless BOOTSTRAP is set, because the public DHT is unreachable
-# for now (the DHT socket binds to loopback; see ../TODO.md). So the app must use the printed
+# A local bootstrap node is started unless BOOTSTRAP is set. Then the app must use the printed
 # --bootstrap address, and only processes on this machine can reach these feeds.
 #
 # Each importer keeps its store in <out-dir>/store-<name>, which is kept between runs: an importer
@@ -24,12 +24,15 @@ MAX_NEW_ITEMS=${MAX_NEW_ITEMS:-2}
 export RUST_LOG=${LIVE_RUST_LOG:-warn}
 PROFILE_FLAG=$([ "$PROFILE" = release ] && echo --release)
 
-# name and source URL of each feed to import
-FEEDS=(
-  "skeptoid https://feed.skeptoid.com/"
-  "chapo https://feeds.soundcloud.com/users/soundcloud:users:211911700/sounds.rss"
-  "xkcd https://xkcd.com/rss.xml"
-)
+# name and source URL of each feed to import, from FEEDS_FILE: "<name> <url>" lines, where '#'
+# starts a comment and anything after the URL is ignored
+FEEDS_FILE=${FEEDS_FILE:-$HRSS/scripts/test_feeds.txt}
+FEEDS=()
+while read -r name url _; do
+  case $name in '' | '#'*) continue ;; esac
+  FEEDS+=("$name $url")
+done < "$FEEDS_FILE"
+[ ${#FEEDS[@]} -gt 0 ] || { echo "no feeds in $FEEDS_FILE"; exit 1; }
 
 (cd "$HRSS" && cargo build -q $PROFILE_FLAG --examples -p hyperrss -p hyperrss-import) || exit 1
 EXAMPLES="$HRSS/target/$PROFILE/examples"

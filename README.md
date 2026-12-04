@@ -122,11 +122,22 @@ same process, so the JSON API is on no port. Files are the exception: WebKitGTK 
 video only over HTTP, so they are served on a loopback port, under a random per-launch path and
 only to requests for that address. Closing the window stops seeding.
 
-`scripts/import_feeds.sh <dir>` mirrors a few real feeds (Skeptoid, Chapo Trap House, xkcd) with a
-local bootstrap node and prints their ids and the `--bootstrap` address to follow them with.
-`scripts/app.sh` does that and opens the desktop app following them, keeping everything in
-`./data` (ignored by git): the importers' stores in `data/feeds`, so feeds keep their ids and
-are not imported again, and the app's in `data/app`. Closing the window stops everything.
+To try it on real feeds, see [Testing](#testing): `scripts/app.sh` opens it on the test feeds.
+
+## Testing
+
+`cargo test` runs the workspace's tests (`cargo test -p hyperrss-desktop` for the desktop app,
+which needs WebKitGTK). Beyond that, the scripts in [`scripts/`](scripts/) run real feeds
+through importers, aggregators and the desktop app; [`scripts/README.md`](scripts/README.md)
+explains each, and how to run the app on them:
+
+```sh
+scripts/app.sh                                  # the desktop app on the test feeds, kept in ./data
+BOOTSTRAP=88.99.3.86:49737 scripts/app.sh       # the same on the public DHT
+```
+
+The feeds we test with, each with a comment on what it exercises, are listed in
+[`scripts/test_feeds.txt`](scripts/test_feeds.txt).
 
 ## formatting
 

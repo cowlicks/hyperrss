@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the desktop app on local feeds: start import_feeds.sh (a local bootstrap node and importers
-# mirroring Skeptoid, Chapo Trap House and xkcd), wait for their feed ids, then open the desktop
-# app following them. Closing the window, or Ctrl-C, stops everything.
+# mirroring the test feeds in scripts/test_feeds.txt), wait for their feed ids, then open the
+# desktop app following them. Closing the window, or Ctrl-C, stops everything. See
+# scripts/README.md.
 #
 # Usage: scripts/app.sh [data-dir]
 #   data-dir       where everything is kept between runs (default: hrss/data, ignored by git):
@@ -12,6 +13,7 @@
 #   MAX_NEW_ITEMS  entries to import per feed on the first run (default 2)
 #   LIVE_RUST_LOG  RUST_LOG for the importers (default "warn")
 #   APP_RUST_LOG   RUST_LOG for the app (default "info")
+#   BOOTSTRAP      a DHT bootstrap node (ip:port), such as a public one, instead of a local one
 set -u
 HRSS=$(cd "$(dirname "$0")/.." && pwd)
 DATA=$(mkdir -p "${1:-$HRSS/data}" && cd "${1:-$HRSS/data}" && pwd)
