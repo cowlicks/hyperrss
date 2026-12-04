@@ -1,13 +1,14 @@
 //! The hyperrss reader app in a desktop window.
 //!
 //! ```sh
-//! cargo run -p hyperrss-desktop -- [--storage <dir>] [--bootstrap <addr>]
+//! cargo run -p hyperrss-desktop -- [--storage <dir>] [--bootstrap <addr>] [--follow <feed-id>]...
 //! ```
 //!
 //! Keeps its feeds in the platform's app data directory (on Linux,
 //! `~/.local/share/org.hyperrss.desktop`), or in `--storage`, and logs to `hyperrss-desktop.log`
 //! there. Discovers peers on the public DHT, or through a local bootstrap node with `--bootstrap`
-//! (see `hyperrss`'s `bootstrap` example).
+//! (see `hyperrss`'s `bootstrap` example). `--follow` (repeatable) follows a feed, as pasting its
+//! id would; followed feeds are remembered. `scripts/app.sh` runs it on local importers.
 //!
 //! The window shows the reader's page from the `hyperrss:` scheme, answered in this process, and
 //! its files from a loopback port only it knows the path to (see the [crate docs](hyperrss_desktop)).
@@ -33,23 +34,27 @@ use hyperrss_desktop::{
 use hyperrss_reader::{AppNotReady, app_not_ready_router};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-const USAGE: &str = "usage: hyperrss-desktop [--storage <dir>] [--bootstrap <addr>]";
+const USAGE: &str =
+    "usage: hyperrss-desktop [--storage <dir>] [--bootstrap <addr>] [--follow <feed-id>]...";
 
 struct Args {
     storage_dir: Option<PathBuf>,
     bootstrap: Option<SocketAddr>,
+    follow: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         storage_dir: None,
         bootstrap: None,
+        follow: Vec::new(),
     };
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
         let mut value = || argv.next().ok_or(format!("{arg} needs a value\n{USAGE}"));
         match arg.as_str() {
             "--storage" => args.storage_dir = Some(PathBuf::from(value()?)),
+            "--follow" => args.follow.push(value()?),
             "--bootstrap" => {
                 let value = value()?;
                 args.bootstrap = Some(
@@ -94,10 +99,10 @@ fn main() {
             };
             std::fs::create_dir_all(&storage_dir)?;
             start_logging(&storage_dir)?;
-            let bootstrap = args.bootstrap;
+            let (bootstrap, follow) = (args.bootstrap, args.follow);
             std::thread::Builder::new()
                 .name("hyperrss-app".to_string())
-                .spawn(move || run_app(storage_dir, bootstrap, scheme_request_receiver))?;
+                .spawn(move || run_app(storage_dir, bootstrap, follow, scheme_request_receiver))?;
             WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -133,6 +138,7 @@ fn start_logging(storage_dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
 fn run_app(
     storage_dir: PathBuf,
     bootstrap: Option<SocketAddr>,
+    follow: Vec<String>,
     scheme_requests: mpsc::UnboundedReceiver<SchemeRequest>,
 ) {
     // Multi-threaded: the swarm and replication still spawn tasks of their own (TODO(spawn)).
@@ -151,7 +157,7 @@ fn run_app(
             .unwrap_or_else(PoisonError::into_inner) = router;
     };
     let open_then_serve_blobs = async {
-        match open_app(&storage_dir, bootstrap).await {
+        match open_app(&storage_dir, bootstrap, &follow).await {
             Ok(app) => {
                 set_router(app.router);
                 if let Err(error) = axum::serve(app.blob_listener, app.blob_server).await {
@@ -190,6 +196,7 @@ struct App {
 async fn open_app(
     storage_dir: &std::path::Path,
     bootstrap: Option<SocketAddr>,
+    follow: &[String],
 ) -> Result<App, Box<dyn Error>> {
     let config = match bootstrap {
         Some(address) => DhtConfig::default().add_bootstrap_node(address),
@@ -200,6 +207,9 @@ async fn open_app(
     swarm.bootstrap().await?;
     let aggregator_dir = storage_dir.join("aggregator");
     let aggregator = Aggregator::open(&aggregator_dir, swarm, AggregatorOptions::default()).await?;
+    for feed_id in follow {
+        aggregator.follow(feed_id)?;
+    }
     tracing::info!(
         followed_feeds = aggregator.followed_feed_ids().len(),
         storage = %aggregator_dir.display(),

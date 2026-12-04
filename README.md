@@ -117,13 +117,16 @@ cargo run --release -p hyperrss-desktop -- --bootstrap 127.0.0.1:PORT --storage 
 ```
 
 It keeps its feeds in the platform's app data directory (`--storage` to choose) and logs to
-`hyperrss-desktop.log` there. The window loads the page from a custom URL scheme answered in the
+`hyperrss-desktop.log` there. `--follow <feed-id>` (repeatable) follows a feed at startup. The window loads the page from a custom URL scheme answered in the
 same process, so the JSON API is on no port. Files are the exception: WebKitGTK plays audio and
 video only over HTTP, so they are served on a loopback port, under a random per-launch path and
 only to requests for that address. Closing the window stops seeding.
 
 `scripts/import_feeds.sh <dir>` mirrors a few real feeds (Skeptoid, Chapo Trap House, xkcd) with a
 local bootstrap node and prints their ids and the `--bootstrap` address to follow them with.
+`scripts/app.sh` does that and opens the desktop app following them, keeping everything in
+`./data` (ignored by git): the importers' stores in `data/feeds`, so feeds keep their ids and
+are not imported again, and the app's in `data/app`. Closing the window stops everything.
 
 ## formatting
 
