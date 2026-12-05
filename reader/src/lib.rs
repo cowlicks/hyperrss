@@ -8,18 +8,21 @@
 //! It reads feeds as RSS, so it shows exactly what a podcast or feed app would get, from an
 //! original feed or from an aggregator's RSS alike. The app runs a `hyperrss-aggregator` in the same
 //! process, behind that aggregator's own routes; the reader's code ([`FeedView`], [`fetch_feed`],
-//! [`parse_feed`]) does not use Hypercores.
+//! [`parse_feed`]) does not use Hypercores. The app also imports RSS feeds into feeds of its own
+//! ([`imports`]).
 //!
 //! The [`server`]'s routes serve plain serializable view structs ([`FeedView`]) as JSON next to a
 //! static page (`static/`), which renders everything. The same routes are served over HTTP by the
 //! `hyperrss-reader` binary and through a webview's custom scheme by `hyperrss-desktop`.
 
 mod feed_view;
+pub mod imports;
 pub mod server;
 
 pub use feed_view::{
     EnclosureDisplay, EnclosureView, FeedView, ItemView, ReaderError, fetch_feed, parse_feed,
 };
+pub use imports::{RssImports, RssImportsDriver};
 pub use server::{AppNotReady, ReaderMode, ReaderState, app_not_ready_router, app_router, router};
 
 /// The HTTP client the reader fetches feeds with.

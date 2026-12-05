@@ -8,7 +8,8 @@
 //! With a feed URL, fetches the feed once to report on it, then serves the page, which fetches it
 //! again on every reload. With `--storage`, runs the app: an aggregator keeping its feeds in
 //! `<dir>`, discovering peers on the public DHT (or a local bootstrap node with `--bootstrap`, see
-//! `hyperrss`'s `bootstrap` example), and a page that opens to the list of followed feeds.
+//! `hyperrss`'s `bootstrap` example), and a page that opens to the list of followed feeds, where RSS
+//! feeds can also be imported (kept in `<dir>` too).
 //!
 //! The page is served on `--listen` (default: any free port on 127.0.0.1) and opened in the
 //! default browser, unless `--no-open`.
@@ -18,7 +19,10 @@ use std::{error::Error, net::SocketAddr, path::PathBuf, process::Command, sync::
 use hyperrss::{DhtConfig, Swarm};
 use hyperrss_aggregator::{Aggregator, AggregatorOptions};
 use hyperrss_aggregator_http::ServeOptions;
-use hyperrss_reader::{ReaderMode, ReaderState, app_router, fetch_feed, http_client, router};
+use hyperrss_reader::{
+    ReaderMode, ReaderState, RssImports, RssImportsDriver, app_router, fetch_feed, http_client,
+    router,
+};
 
 const USAGE: &str = "usage: hyperrss-reader <feed-url> [--listen <addr>] [--no-open]\n   \
      or: hyperrss-reader --storage <dir> [--bootstrap <addr>] [--listen <addr>] [--no-open]";
@@ -132,7 +136,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let args = parse_args()?;
     let http_client = http_client()?;
 
-    let app = match args.showing {
+    let (app, imports_driver): (_, Option<RssImportsDriver>) = match args.showing {
         Showing::OneFeed { feed_url } => {
             match fetch_feed(&http_client, &feed_url).await {
                 Ok(feed) => println!(
@@ -143,10 +147,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 // Still serve: the page shows the error, and a reload retries.
                 Err(error) => eprintln!("warning: {error}"),
             }
-            router(ReaderState {
+            let app = router(ReaderState {
                 mode: ReaderMode::OneFeed { feed_url },
                 http_client,
-            })
+            });
+            (app, None)
         }
         Showing::FollowedFeeds {
             storage_dir,
@@ -166,7 +171,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 aggregator.followed_feed_ids().len(),
                 storage_dir.display()
             );
-            app_router(Arc::new(aggregator), ServeOptions::default(), http_client)
+            let aggregator = Arc::new(aggregator);
+            let (imports, imports_driver) =
+                RssImports::open(&storage_dir, aggregator.clone(), http_client.clone())?;
+            let app = app_router(aggregator, imports, ServeOptions::default(), http_client);
+            (app, Some(imports_driver))
         }
     };
 
@@ -176,10 +185,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if args.open_browser {
         open_in_browser(&page_url);
     }
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    });
+    let run_imports = async {
+        match imports_driver {
+            Some(driver) => driver.run().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        served = serve => served?,
+        () = run_imports => {}
+    }
     Ok(())
 }

@@ -4,14 +4,51 @@
 #[path = "../../aggregator/tests/common/mod.rs"]
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use common::{Result, bootstrap_node, writer_with_an_episode};
 use hyperrss::{DhtConfig, Swarm};
 use hyperrss_aggregator::{Aggregator, AggregatorOptions};
 use hyperrss_aggregator_http::ServeOptions;
-use hyperrss_reader::{app_router, http_client};
+use hyperrss_reader::{RssImports, app_router, http_client};
 use serde_json::Value;
+
+/// Serve the app, kept in `storage_dir`, on a loopback port, and run its imports. Returns the
+/// page's origin.
+async fn serve_app(bootstrap: SocketAddr, storage_dir: &Path) -> Result<String> {
+    let aggregator = Arc::new(
+        Aggregator::open(
+            storage_dir,
+            Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap)).await?,
+            AggregatorOptions::default(),
+        )
+        .await?,
+    );
+    let (imports, imports_driver) =
+        RssImports::open(storage_dir, aggregator.clone(), http_client()?)?;
+    let app = app_router(aggregator, imports, ServeOptions::default(), http_client()?);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(imports_driver.run());
+    Ok(origin)
+}
+
+fn test_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?)
+}
+
+async fn post_json(http: &reqwest::Client, url: &str, body: Value) -> Result<(u16, String)> {
+    let response = http
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await?;
+    Ok((response.status().as_u16(), response.text().await?))
+}
 
 async fn get_json(http: &reqwest::Client, url: &str) -> Result<(u16, Value)> {
     let response = http.get(url).send().await?;
@@ -26,23 +63,8 @@ async fn the_app_follows_refreshes_and_shows_a_feed() -> Result<()> {
     let bootstrap = bootstrap_node().await?;
     let writer = writer_with_an_episode(bootstrap).await?;
     let storage = tempfile::tempdir()?;
-    let aggregator = Aggregator::open(
-        storage.path(),
-        Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap)).await?,
-        AggregatorOptions::default(),
-    )
-    .await?;
-    let app = app_router(
-        Arc::new(aggregator),
-        ServeOptions::default(),
-        http_client()?,
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let origin = format!("http://{}", listener.local_addr()?);
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let origin = serve_app(bootstrap, storage.path()).await?;
+    let http = test_client()?;
 
     let (_, config) = get_json(&http, &format!("{origin}/reader/config")).await?;
     assert_eq!(config, serde_json::json!({"follows_feeds": true}));
@@ -78,6 +100,132 @@ async fn the_app_follows_refreshes_and_shows_a_feed() -> Result<()> {
     assert!(
         enclosure_url.starts_with(&format!("{origin}/feeds/{}/blobs/", writer.feed_id())),
         "{enclosure_url}"
+    );
+    Ok(())
+}
+
+/// A source feed of three entries, served over HTTP, and a document that is not a feed.
+async fn serve_source_feeds() -> Result<String> {
+    const SOURCE_FEED: &str = r#"<?xml version="1.0"?>
+<rss version="2.0"><channel>
+  <title>A source blog</title><link>https://example.com/</link><description>Posts</description>
+  <item><guid>post-3</guid><title>Post 3</title><pubDate>Wed, 03 Jan 2024 00:00:00 GMT</pubDate>
+    <description>The third post</description></item>
+  <item><guid>post-2</guid><title>Post 2</title><pubDate>Tue, 02 Jan 2024 00:00:00 GMT</pubDate>
+    <description>The second post</description></item>
+  <item><guid>post-1</guid><title>Post 1</title><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate>
+    <description>The first post</description></item>
+</channel></rss>"#;
+    let source = axum::Router::new()
+        .route("/rss.xml", axum::routing::get(|| async { SOURCE_FEED }))
+        .route("/not-a-feed", axum::routing::get(|| async { "just text" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, source).await.unwrap() });
+    Ok(origin)
+}
+
+/// The page's path through importing: a URL that is not a feed is refused with nothing created; a
+/// feed's newest entries are imported, up to the number asked for, into a feed the app follows and
+/// shows; importing it again is a no-op; and unfollowing it ends the import.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let source = serve_source_feeds().await?;
+    let storage = tempfile::tempdir()?;
+    let origin = serve_app(bootstrap, storage.path()).await?;
+    let http = test_client()?;
+    let imports_url = format!("{origin}/reader/imports");
+
+    let (status, error) = post_json(
+        &http,
+        &imports_url,
+        serde_json::json!({"source_url": format!("{source}/not-a-feed"), "max_new_items": 2}),
+    )
+    .await?;
+    assert_eq!(status, 502, "{error}");
+    assert!(error.contains("could not parse"), "{error}");
+    let (status, error) = post_json(
+        &http,
+        &imports_url,
+        serde_json::json!({"source_url": "ftp://example.com/rss.xml", "max_new_items": 2}),
+    )
+    .await?;
+    assert_eq!(status, 400, "{error}");
+    let (status, error) = post_json(
+        &http,
+        &imports_url,
+        serde_json::json!({"source_url": format!("{source}/rss.xml"), "max_new_items": 0}),
+    )
+    .await?;
+    assert_eq!(status, 400, "{error}");
+    let (_, followed) = get_json(&http, &format!("{origin}/api/feeds")).await?;
+    assert_eq!(
+        followed,
+        serde_json::json!([]),
+        "a refused import creates nothing"
+    );
+
+    let new_import =
+        serde_json::json!({"source_url": format!("{source}/rss.xml"), "max_new_items": 2});
+    let (status, body) = post_json(&http, &imports_url, new_import.clone()).await?;
+    assert_eq!(status, 201, "{body}");
+    let started: Value = serde_json::from_str(&body)?;
+    assert_eq!(started["newly_imported"], true);
+    let feed_id = started["feed_id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let import = loop {
+        let (_, imports) = get_json(&http, &imports_url).await?;
+        let import = imports[0].clone();
+        assert_eq!(import["feed_id"], feed_id.as_str(), "{imports}");
+        if import["state"] != "importing" {
+            break import;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "still importing: {imports}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(import["state"], "imported", "{import}");
+    assert_eq!(import["appended"], 2, "{import}");
+    assert_eq!(import["source_url"], format!("{source}/rss.xml"));
+    assert_eq!(import["max_new_items"], 2);
+
+    let (status, feed) =
+        get_json(&http, &format!("{origin}/reader/feed?feed_id={feed_id}")).await?;
+    assert_eq!(status, 200, "{feed}");
+    assert_eq!(feed["title"], "A source blog");
+    let mut titles: Vec<&str> = feed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["title"].as_str().unwrap())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Post 2", "Post 3"], "the newest two: {feed}");
+
+    let (status, body) = post_json(&http, &imports_url, new_import).await?;
+    assert_eq!(status, 200, "{body}");
+    let again: Value = serde_json::from_str(&body)?;
+    assert_eq!(
+        again,
+        serde_json::json!({"feed_id": feed_id, "newly_imported": false})
+    );
+    let (_, imports) = get_json(&http, &imports_url).await?;
+    assert_eq!(imports.as_array().unwrap().len(), 1, "{imports}");
+
+    let unfollowed = http
+        .delete(format!("{origin}/api/feeds/{feed_id}"))
+        .send()
+        .await?;
+    assert!(unfollowed.status().is_success());
+    let (_, imports) = get_json(&http, &imports_url).await?;
+    assert_eq!(
+        imports,
+        serde_json::json!([]),
+        "an unfollowed feed's import is not listed"
     );
     Ok(())
 }

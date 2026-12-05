@@ -66,8 +66,10 @@ summary { cursor: pointer; color: var(--muted-text); font-size: 0.875rem; }
 
 /* The list of followed feeds. */
 .view-header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
-#follow-form { margin: 1rem 0; }
-#follow-form label { display: block; color: var(--muted-text); font-size: 0.875rem; margin-bottom: 0.25rem; }
+#follow-form, #import-form { margin: 1rem 0; }
+#follow-form label, #import-form > label { display: block; color: var(--muted-text); font-size: 0.875rem; margin-bottom: 0.25rem; }
+.follow-row label { display: flex; align-items: center; gap: 0.35rem; color: var(--muted-text); font-size: 0.875rem; white-space: nowrap; }
+.follow-row input#import-max-new-items { flex: 0 0 4.5rem; }
 .follow-row { display: flex; gap: 0.5rem; }
 .follow-row input {
   flex: 1; min-width: 0; font: inherit; padding: 0.35rem 0.6rem; border-radius: 0.4rem;

@@ -86,6 +86,15 @@ pub enum AggregatorError {
     /// The feed is not followed by this aggregator.
     #[error("feed {0} is not followed")]
     NotFollowed(String),
+    /// Creating a feed of this aggregator's own failed.
+    #[error("could not create feed {name:?}: {source}")]
+    CreateFeed {
+        /// The feed's name in the store.
+        name: String,
+        /// Why it could not be created.
+        #[source]
+        source: PeerError,
+    },
     /// Opening a followed feed failed, including not finding its writer in time
     /// ([`PeerError::DiscoveryTimeout`]).
     #[error("could not open feed {feed_id}: {source}")]
@@ -222,6 +231,31 @@ impl Aggregator {
         self.replication.swarm().join(topic, JoinOpts::Both);
         info!(%feed_id, "following feed");
         Ok(true)
+    }
+
+    /// A feed of this aggregator's own, which it can write to: the feed named `name` in its
+    /// store, created if it does not exist yet, then followed (see [`Aggregator::follow`]) so that
+    /// it is listed, announced on the DHT and served to readers like any other. The same name
+    /// always gives the same feed. Returns its id and its writer [`Peer`], which
+    /// [`Aggregator::feed`] also returns from then on, across restarts too.
+    pub async fn create_feed(&self, name: &str) -> Result<(String, Arc<Peer>), AggregatorError> {
+        let peer = Peer::writer(&self.store, name).await.map_err(|source| {
+            AggregatorError::CreateFeed {
+                name: name.to_string(),
+                source,
+            }
+        })?;
+        let feed_id = peer.feed_id();
+        let peer = Arc::new(peer);
+        let cell = lock(&self.peers)
+            .entry(feed_id.clone())
+            .or_default()
+            .clone();
+        // Already set if the feed was opened before; it is the same cores either way.
+        let _ = cell.set(peer.clone());
+        self.follow(&feed_id)?;
+        info!(%feed_id, %name, "created own feed");
+        Ok((feed_id, peer))
     }
 
     /// Stop following the feed with this id, forgetting it across restarts. Returns whether it

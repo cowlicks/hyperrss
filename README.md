@@ -104,8 +104,19 @@ cargo run -p hyperrss-reader -- --storage ./app-store --bootstrap 127.0.0.1:PORT
 It opens to the list of followed feeds. Paste a feed id to follow it, then **Refresh** to fetch
 every feed's newest items; each feed shows whether a peer is serving it and how its last update
 went, and opens to its items. Startup fetches nothing: feeds are read from what is stored until a
-refresh. The app runs an aggregator in the same process but uses it only through
-`hyperrss-aggregator-http`'s routes (`/feeds/`, `/api/`), as any client would. Rust parses each
+refresh.
+
+It can also publish: give **Import an RSS feed** a feed's URL and how many of its newest entries
+to take (default 5; older ones are skipped for good, and an empty number takes every entry), and
+the app mirrors it, media included, into a feed of its own that it follows, announces and serves,
+so others can follow it by its id. It checks the source for new entries every 10 minutes while
+open, and keeps importing across restarts until the feed is unfollowed. The source URLs stay in
+`rss_imports.json` in the storage directory, never in the feed, since they can be private (a paid
+podcast's carries a subscriber's token).
+
+The app runs an aggregator in the same process but reads feeds only through
+`hyperrss-aggregator-http`'s routes (`/feeds/`, `/api/`), as any client would; importing, which
+writes feeds of the aggregator's own, is the exception (`reader/src/imports.rs`). Rust parses each
 feed into plain structs served as JSON at `/reader/feed`, and a static page in `reader/static/`
 renders them.
 
@@ -117,7 +128,8 @@ cargo run --release -p hyperrss-desktop -- --bootstrap 127.0.0.1:PORT --storage 
 ```
 
 It keeps its feeds in the platform's app data directory (`--storage` to choose) and logs to
-`hyperrss-desktop.log` there. `--follow <feed-id>` (repeatable) follows a feed at startup. The window loads the page from a custom URL scheme answered in the
+`hyperrss-desktop.log` there. `--follow <feed-id>` (repeatable) follows a feed at startup. It
+imports RSS feeds as above. The window loads the page from a custom URL scheme answered in the
 same process, so the JSON API is on no port. Files are the exception: WebKitGTK plays audio and
 video only over HTTP, so they are served on a loopback port, under a random per-launch path and
 only to requests for that address. Closing the window stops seeding.

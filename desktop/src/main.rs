@@ -31,7 +31,7 @@ use hyperrss_desktop::{
     SCHEME, SchemeRequest, blob_server_router, blob_server_token, scheme_origin,
     serve_scheme_requests,
 };
-use hyperrss_reader::{AppNotReady, app_not_ready_router};
+use hyperrss_reader::{AppNotReady, RssImports, RssImportsDriver, app_not_ready_router};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 const USAGE: &str =
@@ -160,9 +160,12 @@ fn run_app(
         match open_app(&storage_dir, bootstrap, &follow).await {
             Ok(app) => {
                 set_router(app.router);
-                if let Err(error) = axum::serve(app.blob_listener, app.blob_server).await {
-                    tracing::error!(%error, "the blob server stopped");
-                }
+                let serve_blobs = async {
+                    if let Err(error) = axum::serve(app.blob_listener, app.blob_server).await {
+                        tracing::error!(%error, "the blob server stopped");
+                    }
+                };
+                futures::join!(serve_blobs, app.imports_driver.run());
             }
             Err(error) => {
                 tracing::error!(%error, "could not start the app");
@@ -186,11 +189,13 @@ fn run_app(
     });
 }
 
-/// The opened app: the routes for the scheme, and the blob server with its socket.
+/// The opened app: the routes for the scheme, the blob server with its socket, and the driver
+/// of its RSS imports.
 struct App {
     router: axum::Router,
     blob_server: axum::Router,
     blob_listener: tokio::net::TcpListener,
+    imports_driver: RssImportsDriver,
 }
 
 async fn open_app(
@@ -230,11 +235,14 @@ async fn open_app(
         &token,
         blob_server_host,
     );
-    let router =
-        hyperrss_reader::app_router(aggregator, serve_options, hyperrss_reader::http_client()?);
+    let http_client = hyperrss_reader::http_client()?;
+    let (imports, imports_driver) =
+        RssImports::open(&aggregator_dir, aggregator.clone(), http_client.clone())?;
+    let router = hyperrss_reader::app_router(aggregator, imports, serve_options, http_client);
     Ok(App {
         router,
         blob_server,
         blob_listener,
+        imports_driver,
     })
 }

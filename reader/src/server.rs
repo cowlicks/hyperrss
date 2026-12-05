@@ -12,7 +12,8 @@
 //!
 //! The reader owns `/`, `/app.js`, `/style.css` and everything under `/reader/`. In the app, the
 //! aggregator's routes ([`feed_routes`]) own `/feeds/` and `/api/`; the reader only talks to them
-//! over HTTP, the way any client would, and never reaches into the aggregator.
+//! over HTTP, the way any client would. The one exception is importing RSS feeds
+//! (`/reader/imports`, [`crate::imports`]), which writes feeds of the aggregator's own.
 //!
 //! In the app, `/reader/feed?feed_id=` reads the feed's RSS by calling the aggregator's routes
 //! in-process, as a request that never touches the network, so the app works the same whether its
@@ -33,7 +34,7 @@ use hyperrss_aggregator_http::{ServeOptions, feed_routes};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
-use crate::{ReaderError, fetch_feed, parse_feed};
+use crate::{ReaderError, RssImports, fetch_feed, parse_feed};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
@@ -152,10 +153,12 @@ fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         )
 }
 
-/// The app: the reader's routes in [`ReaderMode::FollowedFeeds`], merged with `aggregator`'s
-/// [`feed_routes`]. Serve them with `axum::serve`.
+/// The app: the reader's routes in [`ReaderMode::FollowedFeeds`] and `imports`' routes, merged
+/// with `aggregator`'s [`feed_routes`]. Serve them with `axum::serve`, and poll the imports'
+/// [`RssImportsDriver`](crate::RssImportsDriver) alongside.
 pub fn app_router(
     aggregator: Arc<Aggregator>,
+    imports: RssImports,
     serve_options: ServeOptions,
     http_client: reqwest::Client,
 ) -> Router {
@@ -166,7 +169,7 @@ pub fn app_router(
         },
         http_client,
     });
-    reader.merge(aggregator_routes)
+    reader.merge(imports.routes()).merge(aggregator_routes)
 }
 
 async fn static_file(content_type: &'static str, body: &'static str) -> Response {
@@ -281,7 +284,7 @@ fn feed_error(status: StatusCode, feed_url: Option<String>, error: String) -> Re
 }
 
 /// `error` and each of its sources, joined, since `reqwest`'s top-level message rarely says why.
-fn error_with_sources(error: &dyn std::error::Error) -> String {
+pub(crate) fn error_with_sources(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

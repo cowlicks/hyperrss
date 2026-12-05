@@ -27,6 +27,19 @@
       <button type="submit">Follow</button>
     </div>
   </form>
+  <form id="import-form">
+    <label for="import-source-url">Import an RSS feed into a feed of your own, which others can follow</label>
+    <div class="follow-row">
+      <input id="import-source-url" name="source_url" type="url" autocomplete="off" spellcheck="false"
+             required placeholder="https://example.com/feed.xml">
+      <label>newest <input id="import-max-new-items" name="max_new_items" type="number" min="1"
+             value="5" title="How many of the newest entries to import. Older ones are skipped for good. Empty imports every entry."></label>
+      <button type="submit">Import</button>
+    </div>
+    <p class="meta">Imports the newest entries with their media, then checks for new ones every 10
+      minutes while the app is open. Older entries are skipped for good; leave the number empty to
+      import every entry.</p>
+  </form>
   <p id="feed-list-message" role="status" hidden></p>
   <ul id="feed-list"></ul>
   <p id="feed-list-empty" class="meta" hidden>Not following any feeds yet.</p>

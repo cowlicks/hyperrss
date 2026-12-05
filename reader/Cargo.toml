@@ -6,12 +6,16 @@ description = "An RSS reader in the browser: one feed for testing, or an app fol
 license = "MIT OR Apache-2.0"
 
 # Reads feeds over HTTP like any other RSS client, so it works the same against an original feed
-# and against an aggregator's RSS. The app mode runs an aggregator in the same process and talks to
-# it only through `hyperrss-aggregator-http`'s routes.
+# and against an aggregator's RSS. The app mode runs an aggregator in the same process and reads
+# feeds only through `hyperrss-aggregator-http`'s routes; importing RSS feeds is the exception, as it
+# writes feeds of the aggregator's own.
 [dependencies]
 hyperrss = { path = "../hyperrss" }
 hyperrss-aggregator = { path = "../aggregator" }
 hyperrss-aggregator-http = { path = "../aggregator-http" }
+# The app imports RSS feeds into feeds of its own (`imports`).
+hyperrss-import = { path = "../import" }
+futures = "0.3"
 axum = "0.8"
 feed-rs = "3.1"
 # The version feed-rs 3.1 uses, for its dates.
@@ -32,5 +36,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 corestore = { path = "../../store" }
 futures-lite = "2"
 hyperdht = { path = "../../swarm/hdht" }
-hyperrss-import = { path = "../import" }
 tempfile = "3.10.0"

@@ -42,6 +42,35 @@ async fn followed_feeds_survive_a_restart() -> Result<()> {
     Ok(())
 }
 
+/// A feed of the aggregator's own is followed, the same name gives the same feed, and after a
+/// restart the aggregator opens it as a writer again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_feed_is_followed_and_stays_writable_across_a_restart() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let storage = tempfile::tempdir()?;
+    let swarm = || Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap));
+    let feed_id = {
+        let aggregator =
+            Aggregator::open(storage.path(), swarm().await?, AggregatorOptions::default()).await?;
+        let (feed_id, writer) = aggregator.create_feed("my feed").await?;
+        assert!(writer.is_writer());
+        assert_eq!(aggregator.followed_feed_ids(), std::slice::from_ref(&feed_id));
+        let (same_feed_id, _) = aggregator.create_feed("my feed").await?;
+        assert_eq!(same_feed_id, feed_id);
+        assert_eq!(aggregator.followed_feed_ids().len(), 1);
+        assert!(aggregator.feed(&feed_id).await?.is_writer());
+        feed_id
+    };
+
+    let reopened =
+        Aggregator::open(storage.path(), swarm().await?, AggregatorOptions::default()).await?;
+    assert_eq!(reopened.followed_feed_ids(), std::slice::from_ref(&feed_id));
+    assert!(reopened.feed(&feed_id).await?.is_writer());
+    let (feed_id_after_restart, _) = reopened.create_feed("my feed").await?;
+    assert_eq!(feed_id_after_restart, feed_id);
+    Ok(())
+}
+
 /// A refresh fetches each feed's metadata and newest items, a feed that cannot be reached does not
 /// hold up the others, and afterwards the list shows what was fetched from local data alone, even
 /// with every writer gone.

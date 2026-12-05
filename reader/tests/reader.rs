@@ -6,8 +6,8 @@ use axum::{Router, extract::State, http::StatusCode, routing::get};
 use hyperrss_reader::{
     AppNotReady, ReaderMode, ReaderState, app_not_ready_router, http_client, router,
 };
-use tower::ServiceExt;
 use serde_json::Value;
+use tower::ServiceExt;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

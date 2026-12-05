@@ -1,5 +1,6 @@
 // Two views, chosen by the URL's hash:
-// - #/ : the list of followed feeds (the app), from the aggregator's JSON API (/api/...).
+// - #/ : the list of followed feeds (the app), from the aggregator's JSON API (/api/...), with
+//   the app's RSS imports (/reader/imports) shown on the feeds they import into.
 // - #/feed/<feed id> : one feed's items, from /reader/feed, which reads the aggregator's RSS for it.
 // When the reader shows one feed (no aggregator), only the feed view exists.
 //
@@ -209,12 +210,15 @@ function showListMessage(text, isError) {
   message.hidden = !text;
 }
 
-// "online" when a peer is replicating the feed, and how the last update went this session.
-function feedState(status) {
-  const online = status.connected_peer_count > 0;
-  const peers = online
-    ? `online, ${status.connected_peer_count} peer${status.connected_peer_count === 1 ? "" : "s"}`
-    : "offline";
+// "online" when a peer is replicating the feed, and how the last update went this session. A feed
+// this app imports into is its own, so it is never offline: its peers are its readers.
+function feedState(status, isOwnFeed) {
+  const count = status.connected_peer_count;
+  const online = isOwnFeed || count > 0;
+  const plural = count === 1 ? "" : "s";
+  const peers = isOwnFeed
+    ? `your feed, ${count} reader${plural} connected`
+    : online ? `online, ${count} peer${plural}` : "offline";
   const update = {
     not_this_session: "not updated yet",
     up_to_date: "up to date",
@@ -224,16 +228,39 @@ function feedState(status) {
   return { online, text: `${peers} · ${update}` };
 }
 
-function renderFeedRow(status) {
+// How an RSS import into this feed is going, as a line for its row.
+function importLine(feedImport) {
+  const source = `Imported from ${feedImport.source_url}`;
+  switch (feedImport.state) {
+    case "importing":
+      return { text: `${source} · importing…`, problem: false };
+    case "imported": {
+      const appended = feedImport.appended === 0
+        ? "no new entries"
+        : `${feedImport.appended} new entr${feedImport.appended === 1 ? "y" : "ies"}`;
+      return { text: `${source} · ${appended} at ${formatDate(feedImport.finished_at)}`, problem: false };
+    }
+    case "failed":
+      return { text: `${source} · import failed: ${feedImport.error}`, problem: true };
+    default:
+      return { text: `${source} · ${feedImport.state}`, problem: false };
+  }
+}
+
+function renderFeedRow(status, feedImport) {
   const summary = status.summary;
   const title = (summary && summary.title) || status.feed_id;
   const titleLink = element("a", { href: `#/feed/${status.feed_id}`, textContent: title });
-  const state = feedState(status);
+  const state = feedState(status, Boolean(feedImport));
   const badge = element("span", {
     className: `feed-state ${state.online ? "online" : "offline"}`,
     textContent: state.text,
   });
   const children = [element("h2", {}, [titleLink]), element("p", { className: "meta" }, [badge])];
+  if (feedImport) {
+    const line = importLine(feedImport);
+    children.push(element("p", { className: line.problem ? "meta problem" : "meta", textContent: line.text }));
+  }
   if (status.last_update.state === "failed") {
     children.push(element("p", { className: "meta problem", textContent: status.last_update.error }));
   }
@@ -255,7 +282,7 @@ function renderFeedRow(status) {
     children.push(element("p", { className: "meta feed-id", textContent: status.feed_id }));
   }
   const unfollowButton = element("button", { type: "button", textContent: "Unfollow", className: "unfollow" });
-  unfollowButton.addEventListener("click", () => unfollow(status.feed_id, title));
+  unfollowButton.addEventListener("click", () => unfollow(status.feed_id, title, Boolean(feedImport)));
   const artwork = status.image_url
     ? element("img", { className: "feed-row-artwork", src: status.image_url, alt: "", loading: "lazy" })
     : element("div", { className: "feed-row-artwork placeholder" });
@@ -266,17 +293,37 @@ function renderFeedRow(status) {
   ]);
 }
 
+// The app's RSS imports, by the id of the feed each imports into, as last fetched.
+let importsByFeedId = new Map();
+
 function renderFeedList(statuses) {
-  document.getElementById("feed-list").replaceChildren(...statuses.map(renderFeedRow));
+  const rows = statuses.map((status) => renderFeedRow(status, importsByFeedId.get(status.feed_id)));
+  document.getElementById("feed-list").replaceChildren(...rows);
   document.getElementById("feed-list-empty").hidden = statuses.length > 0;
+}
+
+// While an import is running, the list is fetched again every few seconds, so its new entries
+// and its state show up without a refresh.
+const IMPORT_POLL_MILLISECONDS = 3000;
+let importPollTimer = null;
+
+async function fetchImports() {
+  const imports = await callApi("GET", "/reader/imports");
+  importsByFeedId = new Map(imports.map((feedImport) => [feedImport.feed_id, feedImport]));
 }
 
 async function showFeedList() {
   document.title = "Feeds · hyperrss reader";
+  clearTimeout(importPollTimer);
   try {
-    renderFeedList(await callApi("GET", "/api/feeds"));
+    const [statuses] = await Promise.all([callApi("GET", "/api/feeds"), fetchImports()]);
+    renderFeedList(statuses);
   } catch (error) {
     showListMessage(`Could not list the feeds: ${error.message || error}`, true);
+  }
+  const importing = [...importsByFeedId.values()].some((feedImport) => feedImport.state === "importing");
+  if (importing && !document.getElementById("feed-list-view").hidden) {
+    importPollTimer = setTimeout(showFeedList, IMPORT_POLL_MILLISECONDS);
   }
 }
 
@@ -313,8 +360,33 @@ async function follow(event) {
   }
 }
 
-async function unfollow(feedId, title) {
-  if (!window.confirm(`Unfollow ${title}?`)) return;
+async function importFeed(event) {
+  event.preventDefault();
+  const urlInput = document.getElementById("import-source-url");
+  const maxInput = document.getElementById("import-max-new-items");
+  const sourceUrl = urlInput.value.trim();
+  if (!sourceUrl) return;
+  const maxNewItems = maxInput.value === "" ? null : Number(maxInput.value);
+  const button = event.target.querySelector("button[type=submit]");
+  button.disabled = true;
+  showListMessage(`Checking ${sourceUrl}…`);
+  try {
+    const result = await callApi("POST", "/reader/imports", { source_url: sourceUrl, max_new_items: maxNewItems });
+    urlInput.value = "";
+    showListMessage(result.newly_imported
+      ? "Importing. Its entries appear below as they are imported; a podcast's take a few minutes."
+      : "That feed is already imported.");
+    await showFeedList();
+  } catch (error) {
+    showListMessage(`Could not import it: ${error.message || error}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function unfollow(feedId, title, isImported) {
+  const question = isImported ? `Unfollow ${title}, and stop importing it?` : `Unfollow ${title}?`;
+  if (!window.confirm(question)) return;
   try {
     await callApi("DELETE", `/api/feeds/${encodeURIComponent(feedId)}`);
     showListMessage(`Unfollowed ${title}.`);
@@ -387,6 +459,7 @@ async function start() {
   document.getElementById("reload-button").addEventListener("click", () => showFeed(shownFeedId));
   document.getElementById("refresh-all-button").addEventListener("click", refreshAll);
   document.getElementById("follow-form").addEventListener("submit", follow);
+  document.getElementById("import-form").addEventListener("submit", importFeed);
   window.addEventListener("hashchange", route);
   route();
 }
