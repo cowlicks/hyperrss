@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- No longer depends on `hypercore_handshake` directly; `CipherTrait` comes from hypercore's
+  re-export, `hypercore::hypercore_handshake`.
 - `OrderedHyperbee` is now `Feed`, and stores `FeedItem`s. The stored format changed, so existing
   feeds can't be read, and it is no longer compatible with JS hyper-rss.
 - Feed order no longer breaks at 1,000,000 items.

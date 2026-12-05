@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 use corestore::Corestore;
 use hyperbee::Hyperbee;
 use hypercore::{
-    GetOptions, Hypercore, HypercoreError, PartialKeypair, VerifyingKey, replication::UpdateOptions,
+    GetOptions, Hypercore, HypercoreError, PartialKeypair, VerifyingKey,
+    hypercore_handshake::CipherTrait, replication::UpdateOptions,
 };
-use hypercore_handshake::CipherTrait;
 use hyperswarm::Topic;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -466,7 +466,7 @@ fn decode_keys_entry(block_zero: Option<Vec<u8>>) -> Result<PeerKeys, PeerError>
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
-    use hypercore_handshake::{
+    use hypercore::hypercore_handshake::{
         Cipher,
         state_machine::{SecStream, hc_specific::generate_keypair},
     };
