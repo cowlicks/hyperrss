@@ -191,7 +191,7 @@ async fn post_json(http: &reqwest::Client, url: &str, body: &str) -> Result<reqw
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn feeds_are_followed_and_unfollowed_over_the_api_and_remembered() -> Result<()> {
+async fn feeds_are_followed_and_unfollowed_over_the_api() -> Result<()> {
     let bootstrap = bootstrap_node().await?;
     let storage = tempfile::tempdir()?;
     let swarm = || Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap));
@@ -199,8 +199,7 @@ async fn feeds_are_followed_and_unfollowed_over_the_api_and_remembered() -> Resu
         feed_status_timeout: Duration::from_millis(200),
         ..AggregatorOptions::default()
     };
-    let aggregator =
-        Arc::new(Aggregator::open(storage.path(), swarm().await?, options.clone()).await?);
+    let aggregator = Arc::new(Aggregator::open(storage.path(), swarm().await?, options).await?);
     let origin = serve(aggregator.clone()).await?;
     let http = reqwest::Client::new();
     let feeds = format!("{origin}/api/feeds");
@@ -238,12 +237,6 @@ async fn feeds_are_followed_and_unfollowed_over_the_api_and_remembered() -> Resu
     assert_eq!(http.delete(&unfollow).send().await?.status(), 204);
     assert_eq!(http.delete(&unfollow).send().await?.status(), 404);
     assert!(aggregator.followed_feed_ids().is_empty());
-
-    let reopened = Aggregator::open(storage.path(), swarm().await?, options).await?;
-    assert!(
-        reopened.followed_feed_ids().is_empty(),
-        "the unfollow was saved"
-    );
     Ok(())
 }
 

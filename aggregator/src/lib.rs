@@ -27,6 +27,7 @@ mod status;
 
 use std::{
     collections::HashMap,
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -48,6 +49,9 @@ pub use status::{FeedStatus, FeedSummary, ItemSummary, LastUpdate};
 const FOLLOWED_FEEDS_FILE: &str = "followed_feeds.json";
 /// Directory in the storage directory holding the [`Corestore`].
 const CORES_DIR: &str = "cores";
+/// File in the storage directory that an open [`Aggregator`] holds an exclusive lock on, so no
+/// second aggregator, in this process or another, writes to the same cores.
+const LOCK_FILE: &str = "LOCK";
 
 /// Errors produced by [`Aggregator`].
 #[derive(Error, Debug)]
@@ -61,6 +65,13 @@ pub enum AggregatorError {
         /// Why it failed.
         #[source]
         source: std::io::Error,
+    },
+    /// Another [`Aggregator`], in this process or another (such as a second copy of the app), has
+    /// the storage directory open.
+    #[error("{path} is in use by another hyperrss app or aggregator")]
+    StorageInUse {
+        /// The storage directory.
+        path: PathBuf,
     },
     /// The followed-feeds file is not a JSON array of feed ids.
     #[error("{path} is not a list of feed ids: {source}")]
@@ -164,6 +175,9 @@ pub struct Aggregator {
     /// [`LastUpdate::NotThisSession`].
     last_updates: Mutex<HashMap<String, LastUpdate>>,
     lookup_refresher: JoinHandle<()>,
+    /// The locked [`LOCK_FILE`], unlocked when this is dropped or the process exits. Declared
+    /// last, so it is dropped after the store.
+    _storage_lock: File,
 }
 
 impl Drop for Aggregator {
@@ -176,6 +190,9 @@ impl Aggregator {
     /// An aggregator keeping its data in `storage_dir`, discovering peers over `swarm`. Resumes
     /// following the feeds it followed before. Does not bootstrap the DHT: against the public
     /// network, call [`Swarm::bootstrap`] first.
+    ///
+    /// Only one aggregator at a time can have `storage_dir` open: while one does, opening it again,
+    /// from this process or another, fails with [`AggregatorError::StorageInUse`].
     pub async fn open(
         storage_dir: impl Into<PathBuf>,
         swarm: Swarm,
@@ -186,6 +203,7 @@ impl Aggregator {
             path: storage_dir.clone(),
             source,
         })?;
+        let storage_lock = lock_storage_dir(&storage_dir)?;
         let store = Corestore::new_disk(storage_dir.join(CORES_DIR)).await?;
         let replication = SwarmReplication::start(&store, swarm);
 
@@ -212,6 +230,7 @@ impl Aggregator {
             peers: Mutex::new(HashMap::new()),
             last_updates: Mutex::new(HashMap::new()),
             lookup_refresher,
+            _storage_lock: storage_lock,
         })
     }
 
@@ -549,4 +568,27 @@ fn write_followed_feed_ids(path: &Path, feed_ids: &[&str]) -> Result<(), Aggrega
     let json = serde_json::to_vec_pretty(feed_ids).expect("a list of strings always serializes");
     std::fs::write(&temporary, json).map_err(to_error(&temporary))?;
     std::fs::rename(&temporary, path).map_err(to_error(path))
+}
+
+/// Take the exclusive lock on `storage_dir`'s [`LOCK_FILE`], or fail with
+/// [`AggregatorError::StorageInUse`] if another aggregator holds it.
+fn lock_storage_dir(storage_dir: &Path) -> Result<File, AggregatorError> {
+    let lock_path = storage_dir.join(LOCK_FILE);
+    let storage_error = |source| AggregatorError::Storage {
+        path: lock_path.clone(),
+        source,
+    };
+    let lock_file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(storage_error)?;
+    match lock_file.try_lock() {
+        Ok(()) => Ok(lock_file),
+        Err(TryLockError::WouldBlock) => Err(AggregatorError::StorageInUse {
+            path: storage_dir.to_path_buf(),
+        }),
+        Err(TryLockError::Error(source)) => Err(storage_error(source)),
+    }
 }

@@ -462,6 +462,8 @@ async function start() {
   document.getElementById("import-form").addEventListener("submit", importFeed);
   window.addEventListener("hashchange", route);
   route();
+  // The list first shows what is stored, then every feed's newest items once fetched.
+  if (followsFeeds) refreshAll();
 }
 
 start();

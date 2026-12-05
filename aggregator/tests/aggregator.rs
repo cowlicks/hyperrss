@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use common::{ARTWORK_BYTES, Result, UNREACHABLE_FEED_ID, bootstrap_node, writer_of_a_podcast};
 use hyperrss::{BlobKey, DhtConfig, Swarm};
-use hyperrss_aggregator::{Aggregator, AggregatorOptions, LastUpdate};
+use hyperrss_aggregator::{Aggregator, AggregatorError, AggregatorOptions, LastUpdate};
 
 /// Followed feeds are remembered across restarts.
 #[tokio::test(flavor = "multi_thread")]
@@ -27,7 +27,7 @@ async fn followed_feeds_survive_a_restart() -> Result<()> {
     assert_eq!(reopened.followed_feed_ids(), [feed_id]);
     assert!(matches!(
         reopened.follow("not-a-feed-id"),
-        Err(hyperrss_aggregator::AggregatorError::InvalidFeedId { .. })
+        Err(AggregatorError::InvalidFeedId { .. })
     ));
     assert!(reopened.unfollow(feed_id)?);
     assert!(!reopened.unfollow(feed_id)?, "unfollowing twice is a no-op");
@@ -39,6 +39,28 @@ async fn followed_feeds_survive_a_restart() -> Result<()> {
         reopened_again.followed_feed_ids().is_empty(),
         "the unfollow was saved"
     );
+    Ok(())
+}
+
+/// While an aggregator has a storage directory open, no other can open it; once it is dropped,
+/// one can.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_aggregator_at_a_time_opens_a_storage_directory() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let storage = tempfile::tempdir()?;
+    let swarm = || Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap));
+    let first =
+        Aggregator::open(storage.path(), swarm().await?, AggregatorOptions::default()).await?;
+
+    let second =
+        Aggregator::open(storage.path(), swarm().await?, AggregatorOptions::default()).await;
+    assert!(
+        matches!(second, Err(AggregatorError::StorageInUse { ref path }) if path == storage.path()),
+        "{second:?}"
+    );
+
+    drop(first);
+    Aggregator::open(storage.path(), swarm().await?, AggregatorOptions::default()).await?;
     Ok(())
 }
 
@@ -54,7 +76,10 @@ async fn an_own_feed_is_followed_and_stays_writable_across_a_restart() -> Result
             Aggregator::open(storage.path(), swarm().await?, AggregatorOptions::default()).await?;
         let (feed_id, writer) = aggregator.create_feed("my feed").await?;
         assert!(writer.is_writer());
-        assert_eq!(aggregator.followed_feed_ids(), std::slice::from_ref(&feed_id));
+        assert_eq!(
+            aggregator.followed_feed_ids(),
+            std::slice::from_ref(&feed_id)
+        );
         let (same_feed_id, _) = aggregator.create_feed("my feed").await?;
         assert_eq!(same_feed_id, feed_id);
         assert_eq!(aggregator.followed_feed_ids().len(), 1);

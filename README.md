@@ -103,8 +103,9 @@ cargo run -p hyperrss-reader -- --storage ./app-store --bootstrap 127.0.0.1:PORT
 
 It opens to the list of followed feeds. Paste a feed id to follow it, then **Refresh** to fetch
 every feed's newest items; each feed shows whether a peer is serving it and how its last update
-went, and opens to its items. Startup fetches nothing: feeds are read from what is stored until a
-refresh.
+went, and opens to its items. On startup the list shows what is stored, then refreshes once.
+Only one app or aggregator at a time can use a storage directory: a second one fails to start
+and says the directory is in use.
 
 It can also publish: give **Import an RSS feed** a feed's URL and how many of its newest entries
 to take (default 5; older ones are skipped for good, and an empty number takes every entry), and
