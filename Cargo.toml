@@ -15,7 +15,6 @@ hypercore_handshake = { path = "../handshake" }
 hypercore-protocol = { path = "../protocol" }
 # Same udx as the hyperswarm workspace, which patches in the local checkout.
 udx = { path = "../async-udx" }
-# feed-rs 3.1 plus fixes not yet upstream: MM:SS itunes:duration, and iTunes duration/image kept
-# without an iTunes title. Builds whatever is checked out in ../feed-rs; these are on its
-# itunes-media-without-title branch. Drop once released.
-feed-rs = { path = "../feed-rs/feed-rs" }
+# feed-rs 3.1 plus fixes not yet upstream: MM:SS itunes:duration (feed-rs/feed-rs#331), and
+# iTunes duration/image kept without an iTunes title
+feed-rs = { git = "https://github.com/cowlicks/feed-rs", branch = "hrss-changes" }
