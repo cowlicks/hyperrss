@@ -106,6 +106,15 @@ manifest -> { schema, live segments: [(start, len, term_index_block)], feed tabl
   segments newest first.
 - Every block is still verified by the Hypercore merkle tree.
 
+### The snapshot backend as built (`search-snapshot`)
+
+The snapshot holds the feed records only, not postings. Readers download all of it and build the
+term index locally, so postings never travel and each reader indexes with its own normalizer
+(`TERM_NORMALIZER_VERSION` then only matters for backends that store postings). The records are
+cut into 64 KiB blocks with a manifest as the last block; an update appends a whole new snapshot
+and manifest in one batch, then clears the previous snapshot. The writer refuses a batch with an
+invalid source URL, or one that would give two feeds the same normalized source URL.
+
 ## Recommended path
 
 1. **Now (hundreds to thousands of feeds):** a whole-index snapshot in a core. Simplest, and
