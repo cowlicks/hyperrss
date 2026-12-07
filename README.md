@@ -112,7 +112,9 @@ It can also publish: give **Import an RSS feed** a feed's URL and how many of it
 to take (default 5; older ones are skipped for good, and an empty number takes every entry), and
 the app mirrors it, media included, into a feed of its own that it follows, announces and serves,
 so others can follow it by its id. It checks the source for new entries every 10 minutes while
-open, and keeps importing across restarts until the feed is unfollowed. The source URLs stay in
+open, and keeps importing across restarts until the feed is unfollowed. **Edit import** on the feed
+changes its source URL or how many entries it takes; the feed keeps its id, so followers keep it
+when a source moves or a subscriber token changes. The source URLs stay in
 `rss_imports.json` in the storage directory, never in the feed, since they can be private (a paid
 podcast's carries a subscriber's token).
 

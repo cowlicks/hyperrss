@@ -20,6 +20,8 @@ axum = "0.8"
 feed-rs = "3.1"
 # The version feed-rs 3.1 uses, for its dates.
 jiff = "1"
+# A random name for each imported feed in the store.
+uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

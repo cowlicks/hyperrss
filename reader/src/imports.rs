@@ -10,10 +10,15 @@
 //!   how many of the newest entries each poll imports at most, so on the first poll it is how much
 //!   of the source's history the feed gets (older entries are skipped for good, see
 //!   `hyperrss-import`); `null` imports every entry. Answers `201 Created` with
-//!   `{"feed_id": …, "newly_imported": true}`, or `200 OK` with `"newly_imported": false` if that
-//!   URL is already imported. Errors are plain text.
+//!   `{"feed_id": …, "newly_imported": true}`, or `200 OK` with `"newly_imported": false` if a
+//!   followed feed already imports that URL. Errors are plain text.
+//! - `PUT /reader/imports/{feed_id}` with the same body: changes an import's source URL or limit.
+//!   A new URL is checked to be a feed first. The import reopens with the new settings and polls
+//!   at once. Answers `200 OK` with its [`ImportStatus`]; `404 Not Found` if no followed feed has
+//!   that id's import, `409 Conflict` if another import already has the URL.
 //!
-//! Importing one URL always writes the same feed: its name in the store is derived from the URL.
+//! Each import writes a feed named in the store by a random id, not by its URL, so the URL can
+//! change (a rotated subscriber token, a moved host) and the feed, its id and its followers stay.
 //! Unfollowing an imported feed stops its import at its next poll, and forgets it.
 //!
 //! The imports are remembered in [`IMPORTS_FILE`] in the storage directory. It holds the source
@@ -34,17 +39,17 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path as UrlPath, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, put},
 };
 use futures::{StreamExt, stream::FuturesUnordered};
 use hyperrss_aggregator::Aggregator;
 use hyperrss_import::{ImportOptions, RssImporter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::{ReaderError, fetch_feed, server::error_with_sources};
@@ -78,8 +83,8 @@ pub enum RssImportsError {
     },
 }
 
-/// One import as remembered in [`IMPORTS_FILE`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One import as remembered in [`IMPORTS_FILE`]: which feed it writes, and its settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SavedImport {
     feed_id: String,
     source_url: String,
@@ -139,8 +144,12 @@ struct Shared {
     imports_file: PathBuf,
     /// Every import, in the order they were added. The source of truth for [`IMPORTS_FILE`].
     imports: Mutex<Vec<ImportStatus>>,
-    /// To [`RssImportsDriver::run`]. Held here, so the driver never sees the channel close.
-    start_import: mpsc::UnboundedSender<SavedImport>,
+    /// To [`RssImportsDriver::run`], the feed id of each new import. Held here, so the driver
+    /// never sees the channel close.
+    start_import: mpsc::UnboundedSender<String>,
+    /// Marked changed whenever an import's settings change, so its running import reopens with
+    /// them at once rather than at its next poll.
+    settings_changed: watch::Sender<()>,
 }
 
 /// The app's RSS imports: their routes and state. See the [module docs](self).
@@ -153,8 +162,9 @@ pub struct RssImports {
 #[derive(Debug)]
 pub struct RssImportsDriver {
     shared: Arc<Shared>,
-    saved: Vec<SavedImport>,
-    new_imports: mpsc::UnboundedReceiver<SavedImport>,
+    /// The feed ids of the remembered imports.
+    saved: Vec<String>,
+    new_imports: mpsc::UnboundedReceiver<String>,
 }
 
 impl RssImports {
@@ -184,10 +194,11 @@ impl RssImports {
             imports_file,
             imports: Mutex::new(imports),
             start_import,
+            settings_changed: watch::Sender::new(()),
         });
         let driver = RssImportsDriver {
             shared: shared.clone(),
-            saved,
+            saved: saved.into_iter().map(|saved| saved.feed_id).collect(),
             new_imports,
         };
         Ok((Self { shared }, driver))
@@ -197,6 +208,7 @@ impl RssImports {
     pub(crate) fn routes(self) -> Router {
         Router::new()
             .route("/reader/imports", get(list_imports).post(start_import))
+            .route("/reader/imports/{feed_id}", put(update_import))
             .with_state(self)
     }
 }
@@ -212,11 +224,11 @@ impl RssImportsDriver {
         } = self;
         let mut running: FuturesUnordered<_> = saved
             .into_iter()
-            .map(|import| run_import(shared.clone(), import))
+            .map(|feed_id| run_import(shared.clone(), feed_id))
             .collect();
         loop {
             tokio::select! {
-                Some(import) = new_imports.recv() => running.push(run_import(shared.clone(), import)),
+                Some(feed_id) = new_imports.recv() => running.push(run_import(shared.clone(), feed_id)),
                 Some(()) = running.next(), if !running.is_empty() => {}
             }
         }
@@ -233,6 +245,23 @@ impl Shared {
         }
     }
 
+    /// The import writing `feed_id`, as it is now.
+    fn saved_import(&self, feed_id: &str) -> Option<SavedImport> {
+        lock(&self.imports)
+            .iter()
+            .find(|import| import.feed_id == feed_id)
+            .map(ImportStatus::saved)
+    }
+
+    /// The followed feed whose import has this source URL, if any.
+    fn followed_import_of(&self, source_url: &str) -> Option<String> {
+        let followed = self.aggregator.followed_feed_ids();
+        lock(&self.imports)
+            .iter()
+            .find(|import| import.source_url == source_url && followed.contains(&import.feed_id))
+            .map(|import| import.feed_id.clone())
+    }
+
     fn forget(&self, feed_id: &str) {
         let mut imports = lock(&self.imports);
         imports.retain(|import| import.feed_id != feed_id);
@@ -242,13 +271,10 @@ impl Shared {
     }
 }
 
-/// Import `import`'s source into its feed every [`POLL_INTERVAL`], until the feed is unfollowed.
-async fn run_import(shared: Arc<Shared>, import: SavedImport) {
-    let SavedImport {
-        feed_id,
-        source_url,
-        max_new_items,
-    } = import;
+/// Import the source of the import writing `feed_id` into that feed every [`POLL_INTERVAL`],
+/// until the feed is unfollowed. When the import's settings change, it reopens with them and
+/// polls at once.
+async fn run_import(shared: Arc<Shared>, feed_id: String) {
     let fail = |error: String| {
         warn!(%feed_id, %error, "could not start importing");
         shared.set_state(&feed_id, ImportState::Failed { error });
@@ -257,23 +283,51 @@ async fn run_import(shared: Arc<Shared>, import: SavedImport) {
         Ok(peer) => peer,
         Err(error) => return fail(error_with_sources(&error)),
     };
-    let options = ImportOptions {
-        max_new_items,
-        ..ImportOptions::default()
-    };
-    let mut importer = match RssImporter::open(&peer, source_url, options).await {
-        Ok(importer) => importer,
-        Err(error) => return fail(error_with_sources(&error)),
-    };
+    let mut settings_changed = shared.settings_changed.subscribe();
+    // The importer, and the settings it was opened with.
+    let mut importer: Option<(SavedImport, RssImporter<'_>)> = None;
     let mut polls = tokio::time::interval(POLL_INTERVAL);
     polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        polls.tick().await;
+        let woken_by_a_settings_change = tokio::select! {
+            _ = polls.tick() => false,
+            Ok(()) = settings_changed.changed() => true,
+        };
         if !shared.aggregator.followed_feed_ids().contains(&feed_id) {
             info!(%feed_id, "the feed was unfollowed, so its import stops");
             shared.forget(&feed_id);
             return;
         }
+        let Some(settings) = shared.saved_import(&feed_id) else {
+            return;
+        };
+        let settings_are_new = importer
+            .as_ref()
+            .is_none_or(|(opened_with, _)| *opened_with != settings);
+        if !settings_are_new && woken_by_a_settings_change {
+            // Another import's settings changed.
+            continue;
+        }
+        if settings_are_new {
+            if importer.is_some() {
+                info!(%feed_id, "the import's settings changed, so it reopens");
+            }
+            let options = ImportOptions {
+                max_new_items: settings.max_new_items,
+                ..ImportOptions::default()
+            };
+            match RssImporter::open(&peer, settings.source_url.clone(), options).await {
+                Ok(opened) => importer = Some((settings, opened)),
+                Err(error) => {
+                    importer = None;
+                    fail(error_with_sources(&error));
+                    continue;
+                }
+            }
+            // The next poll comes a whole interval after this one.
+            polls.reset();
+        }
+        let (_, importer) = importer.as_mut().expect("opened above when it was missing");
         shared.set_state(&feed_id, ImportState::Importing);
         let state = match importer.import_once().await {
             Ok(report) => {
@@ -317,39 +371,61 @@ async fn list_imports(State(imports): State<RssImports>) -> Json<Vec<ImportStatu
     )
 }
 
+/// The trimmed source URL of `new_import`, or the `400 Bad Request` refusing it.
+fn checked_import_settings(new_import: &NewImport) -> Result<String, (StatusCode, String)> {
+    let source_url = new_import.source_url.trim();
+    if new_import.max_new_items == Some(0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "import at least one entry, or no limit to import every entry".to_string(),
+        ));
+    }
+    if !reqwest::Url::parse(source_url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{source_url:?} is not an http or https URL"),
+        ));
+    }
+    Ok(source_url.to_string())
+}
+
+/// Fetch `source_url` to check that it is a feed, before anything is changed, so a mistyped URL
+/// leaves nothing behind.
+async fn check_is_a_feed(shared: &Shared, source_url: &str) -> Result<(), (StatusCode, String)> {
+    fetch_feed(&shared.http_client, source_url)
+        .await
+        .map_err(|error| {
+            let status = match error {
+                ReaderError::HttpClient(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (status, error_with_sources(&error))
+        })
+        .map(|_feed| ())
+}
+
 async fn start_import(
     State(imports): State<RssImports>,
     Json(new_import): Json<NewImport>,
 ) -> Response {
     let shared = &imports.shared;
-    let source_url = new_import.source_url.trim();
-    if new_import.max_new_items == Some(0) {
-        return (
-            StatusCode::BAD_REQUEST,
-            "import at least one entry, or no limit to import every entry",
-        )
-            .into_response();
-    }
-    if !reqwest::Url::parse(source_url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("{source_url:?} is not an http or https URL"),
-        )
-            .into_response();
-    }
-    // Before anything is created, so a mistyped URL leaves nothing behind.
-    if let Err(error) = fetch_feed(&shared.http_client, source_url).await {
-        let status = match error {
-            ReaderError::HttpClient(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            _ => StatusCode::BAD_GATEWAY,
+    let source_url = match checked_import_settings(&new_import) {
+        Ok(source_url) => source_url,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Some(feed_id) = shared.followed_import_of(&source_url) {
+        let body = ImportStarted {
+            feed_id,
+            newly_imported: false,
         };
-        return (status, error_with_sources(&error)).into_response();
+        return (StatusCode::OK, Json(body)).into_response();
     }
-    let (feed_id, _) = match shared
-        .aggregator
-        .create_feed(&format!("rss-import {source_url}"))
-        .await
-    {
+    if let Err(refusal) = check_is_a_feed(shared, &source_url).await {
+        return refusal.into_response();
+    }
+    // Named by a random id rather than the URL, so the URL can change and the feed stays.
+    let feed_name = format!("rss-import {}", uuid::Uuid::new_v4());
+    let (feed_id, _) = match shared.aggregator.create_feed(&feed_name).await {
         Ok(created) => created,
         Err(error) => {
             return (
@@ -361,19 +437,12 @@ async fn start_import(
     };
     let import = ImportStatus {
         feed_id: feed_id.clone(),
-        source_url: source_url.to_string(),
+        source_url,
         max_new_items: new_import.max_new_items,
         state: ImportState::Importing,
     };
     {
         let mut statuses = lock(&shared.imports);
-        if statuses.iter().any(|status| status.feed_id == feed_id) {
-            let body = ImportStarted {
-                feed_id,
-                newly_imported: false,
-            };
-            return (StatusCode::OK, Json(body)).into_response();
-        }
         statuses.push(import.clone());
         if let Err(error) = write_saved_imports(&shared.imports_file, &statuses) {
             statuses.pop();
@@ -387,13 +456,75 @@ async fn start_import(
     info!(%feed_id, max_new_items = ?import.max_new_items, "starting an RSS import");
     shared
         .start_import
-        .send(import.saved())
+        .send(feed_id.clone())
         .expect("the driver's receiver lives as long as the sender it shares");
     let body = ImportStarted {
         feed_id,
         newly_imported: true,
     };
     (StatusCode::CREATED, Json(body)).into_response()
+}
+
+/// `PUT /reader/imports/{feed_id}`: change an import's source URL or limit. See the
+/// [module docs](self).
+async fn update_import(
+    State(imports): State<RssImports>,
+    UrlPath(feed_id): UrlPath<String>,
+    Json(new_settings): Json<NewImport>,
+) -> Response {
+    let shared = &imports.shared;
+    let source_url = match checked_import_settings(&new_settings) {
+        Ok(source_url) => source_url,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            format!("no followed feed {feed_id} is imported"),
+        )
+            .into_response()
+    };
+    if !shared.aggregator.followed_feed_ids().contains(&feed_id) {
+        return not_found();
+    }
+    let Some(current) = shared.saved_import(&feed_id) else {
+        return not_found();
+    };
+    if let Some(other_feed_id) = shared.followed_import_of(&source_url)
+        && other_feed_id != feed_id
+    {
+        return (
+            StatusCode::CONFLICT,
+            format!("feed {other_feed_id} already imports {source_url}"),
+        )
+            .into_response();
+    }
+    if source_url != current.source_url
+        && let Err(refusal) = check_is_a_feed(shared, &source_url).await
+    {
+        return refusal.into_response();
+    }
+    let updated = {
+        let mut statuses = lock(&shared.imports);
+        let Some(position) = statuses.iter().position(|import| import.feed_id == feed_id) else {
+            return not_found();
+        };
+        let previous = statuses[position].clone();
+        statuses[position].source_url = source_url;
+        statuses[position].max_new_items = new_settings.max_new_items;
+        if let Err(error) = write_saved_imports(&shared.imports_file, &statuses) {
+            statuses[position] = previous;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not save the import: {error}"),
+            )
+                .into_response();
+        }
+        statuses[position].clone()
+    };
+    info!(%feed_id, max_new_items = ?updated.max_new_items, "changed an RSS import's settings");
+    shared.settings_changed.send_replace(());
+    (StatusCode::OK, Json(updated)).into_response()
 }
 
 fn read_saved_imports(path: &Path) -> Result<Vec<SavedImport>, RssImportsError> {

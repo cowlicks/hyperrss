@@ -3,7 +3,7 @@
 //   the app's RSS imports (/reader/imports) shown on the feeds they import into.
 // - #/feed/<feed id> : one feed's items, from /reader/feed, which reads the aggregator's RSS for it.
 //   What the aggregator holds is shown at once, then replaced by the feed as updated from its
-//   peers, with a loading bar at the top while that is in flight.
+//   peers, with a placeholder item and a spinner at the top of its items while that is in flight.
 // When the reader shows one feed (no aggregator), only the feed view exists.
 //
 // Feed text is only ever inserted as text (textContent), never as HTML; item HTML goes into a
@@ -184,15 +184,14 @@ let shownFeedId = null;
 let latestShowFeedCall = 0;
 
 // In the app: what the aggregator holds at once, then the feed as updated from its peers, which
-// can take the aggregator's update timeout when no peer is serving it. The loading bar shows
+// can take the aggregator's update timeout when no peer is serving it. A placeholder item shows
 // while that update is in flight. The reader's one feed has no aggregator, so it is one fetch.
 async function showFeed(feedId) {
   shownFeedId = feedId;
   const call = ++latestShowFeedCall;
   const isCurrent = () => call === latestShowFeedCall;
   const errorBox = document.getElementById("feed-error");
-  const loadingBar = document.getElementById("feed-loading");
-  loadingBar.hidden = false;
+  showLoadingItem();
   let shownHeldFeed = false;
   if (feedId != null) {
     try {
@@ -200,6 +199,7 @@ async function showFeed(feedId) {
       // A feed never fetched holds nothing: keep "Loading…" rather than show an empty feed.
       if (isCurrent() && (heldFeed.title || heldFeed.items.length > 0)) {
         renderFeed(heldFeed);
+        showLoadingItem();
         errorBox.hidden = true;
         shownHeldFeed = true;
       }
@@ -218,13 +218,24 @@ async function showFeed(feedId) {
     errorBox.textContent = String(error.message || error);
     errorBox.hidden = false;
   } finally {
-    if (isCurrent()) loadingBar.hidden = true;
+    if (isCurrent()) document.getElementById("feed-loading-item")?.remove();
   }
+}
+
+// The placeholder at the top of the feed's items while it is updated from its peers.
+function showLoadingItem() {
+  if (document.getElementById("feed-loading-item")) return;
+  const placeholder = element(
+    "article",
+    { id: "feed-loading-item", className: "item loading-item" },
+    [element("div", { className: "spinner" }), element("span", { textContent: "Checking for new items…" })],
+  );
+  placeholder.setAttribute("role", "status");
+  document.getElementById("feed-items").prepend(placeholder);
 }
 
 function clearFeedView() {
   latestShowFeedCall++; // Drops any feed still loading.
-  document.getElementById("feed-loading").hidden = true;
   document.title = "hyperrss reader";
   document.getElementById("feed-title").textContent = "Loading…";
   document.getElementById("feed-artwork").hidden = true;
@@ -294,6 +305,13 @@ function renderFeedRow(status, feedImport) {
   if (feedImport) {
     const line = importLine(feedImport);
     children.push(element("p", { className: line.problem ? "meta problem" : "meta", textContent: line.text }));
+    if (importEditor?.feedId === status.feed_id) {
+      children.push(importEditor.form);
+    } else {
+      const editButton = element("button", { type: "button", className: "link-button", textContent: "Edit import" });
+      editButton.addEventListener("click", () => openImportEditor(feedImport));
+      children.push(editButton);
+    }
   }
   if (status.last_update.state === "failed") {
     children.push(element("p", { className: "meta problem", textContent: status.last_update.error }));
@@ -330,7 +348,11 @@ function renderFeedRow(status, feedImport) {
 // The app's RSS imports, by the id of the feed each imports into, as last fetched.
 let importsByFeedId = new Map();
 
+// The feed statuses last rendered, to render the list again without fetching.
+let renderedFeedStatuses = [];
+
 function renderFeedList(statuses) {
+  renderedFeedStatuses = statuses;
   const rows = statuses.map((status) => renderFeedRow(status, importsByFeedId.get(status.feed_id)));
   document.getElementById("feed-list").replaceChildren(...rows);
   document.getElementById("feed-list-empty").hidden = statuses.length > 0;
@@ -416,6 +438,60 @@ async function importFeed(event) {
   } finally {
     button.disabled = false;
   }
+}
+
+// The import whose source URL and limit are being edited: `{ feedId, form }`. The form is kept
+// across the list's re-renders (it is re-rendered every few seconds while anything imports), so
+// what has been typed survives them.
+let importEditor = null;
+
+function openImportEditor(feedImport) {
+  const urlInput = element("input", {
+    type: "url", required: true, value: feedImport.source_url, autocomplete: "off", spellcheck: false,
+  });
+  const maxInput = element("input", {
+    type: "number", min: 1, value: feedImport.max_new_items ?? "",
+    title: "How many of the newest new entries each check imports. Empty imports every entry.",
+  });
+  const saveButton = element("button", { type: "submit", textContent: "Save" });
+  const cancelButton = element("button", { type: "button", textContent: "Cancel" });
+  const form = element("form", { className: "import-editor" }, [
+    element("label", {}, ["Source URL", urlInput]),
+    element("div", { className: "follow-row" }, [
+      element("label", {}, ["newest ", maxInput]),
+      saveButton,
+      cancelButton,
+    ]),
+  ]);
+  cancelButton.addEventListener("click", closeImportEditor);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    saveButton.disabled = true;
+    const sourceUrl = urlInput.value.trim();
+    const urlChanged = sourceUrl !== feedImport.source_url;
+    if (urlChanged) showListMessage(`Checking ${sourceUrl}…`);
+    try {
+      await callApi("PUT", `/reader/imports/${encodeURIComponent(feedImport.feed_id)}`, {
+        source_url: sourceUrl,
+        max_new_items: maxInput.value === "" ? null : Number(maxInput.value),
+      });
+      showListMessage(urlChanged ? "Saved. The feed keeps its id; checking the new source now." : "Saved.");
+      importEditor = null;
+      await showFeedList();
+    } catch (error) {
+      showListMessage(`Could not save it: ${error.message || error}`, true);
+    } finally {
+      saveButton.disabled = false;
+    }
+  });
+  importEditor = { feedId: feedImport.feed_id, form };
+  renderFeedList(renderedFeedStatuses);
+  urlInput.focus();
+}
+
+function closeImportEditor() {
+  importEditor = null;
+  renderFeedList(renderedFeedStatuses);
 }
 
 async function unfollow(feedId, title, isImported) {

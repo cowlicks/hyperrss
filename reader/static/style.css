@@ -96,28 +96,26 @@ button:disabled { opacity: 0.6; cursor: progress; }
   .feed-row { flex-direction: column; }
 }
 
-/* A thin bar across the top of the window while a feed is being updated from its peers. */
-#feed-loading {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 3px;
-  overflow: hidden;
-  background: var(--border);
-  z-index: 10;
+/* The placeholder item at the top of a feed while it is being updated from its peers. */
+.loading-item { align-items: center; color: var(--muted-text); }
+/* `.loading-item > .spinner`, not `.spinner`, to win over `.item > div`, which stretches an item's
+   text column. */
+.loading-item > .spinner {
+  width: 1.5rem; height: 1.5rem; flex: none;
+  border: 3px solid var(--border); border-top-color: var(--accent); border-radius: 50%;
+  animation: spin 0.9s linear infinite;
 }
-#feed-loading[hidden] { display: none; }
-#feed-loading::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 30%;
-  background: var(--accent);
-  animation: feed-loading-slide 1.2s ease-in-out infinite;
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Editing an import's source URL and limit, in its row of the feed list. */
+.import-editor { margin: 0.5rem 0; display: grid; gap: 0.4rem; }
+.import-editor > label { display: grid; gap: 0.2rem; color: var(--muted-text); font-size: 0.875rem; }
+.import-editor > label > input {
+  font: inherit; padding: 0.35rem 0.6rem; border-radius: 0.4rem;
+  border: 1px solid var(--border); background: var(--card-background); color: var(--text);
 }
-@keyframes feed-loading-slide {
-  from { left: -30%; }
-  to { left: 100%; }
+.import-editor input[type=number] { flex: 0 0 4.5rem; }
+.link-button {
+  background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit;
+  font-size: 0.875rem;
 }
