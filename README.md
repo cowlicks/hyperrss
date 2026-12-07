@@ -24,8 +24,9 @@ A Cargo workspace. Each crate is a directory at the top level:
 How a feed is laid out on its Hypercores, at the level another implementation needs, is in
 [`SCHEMA.md`](./SCHEMA.md).
 
-The root `Cargo.toml` holds the `[patch.crates-io]` entries pointing at local checkouts of
-unreleased crates. Patches only take effect in the workspace root, so every crate shares them.
+Every Hypercore crate comes from crates.io, so a clone builds on its own. The root `Cargo.toml`
+patches in one fork, of `feed-rs`, for fixes not yet upstream; patches only take effect in the
+workspace root, so every crate shares it.
 
 # Usage
 

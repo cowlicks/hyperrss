@@ -10,7 +10,7 @@ hyperrss = { path = "../hyperrss" }
 # For the RSS kinds' types (`RssFeedMetadata`, `RssItemData`, ...), which are defined there.
 hyperrss-import = { path = "../import" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-corestore = { path = "../../store" }
+corestore = "0.1.0"
 futures-lite = "2"
 serde_json = "1"
 thiserror = "1"
@@ -20,6 +20,6 @@ serde = { version = "1", features = ["derive"] }
 futures = "0.3"
 
 [dev-dependencies]
-hyperdht = { path = "../../swarm/hdht" }
+hyperdht = "0.2.0"
 tempfile = "3.10.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

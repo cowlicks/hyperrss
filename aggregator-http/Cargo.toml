@@ -23,8 +23,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 # For the RSS kinds' types the tests write feeds with.
 hyperrss-import = { path = "../import" }
-corestore = { path = "../../store" }
-hyperdht = { path = "../../swarm/hdht" }
+corestore = "0.1.0"
+hyperdht = "0.2.0"
 reqwest = { version = "0.12", default-features = false }
 serde_json = "1"
 tempfile = "3.10.0"

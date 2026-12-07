@@ -8,13 +8,6 @@ resolver = "3"
 
 # Patches only take effect in the workspace root, so every crate here shares them.
 [patch.crates-io]
-hypercore = { path = "../core" }
-# For debugging dropped connections: unreleased IO error context. Drop once it is released.
-hypercore_handshake = { path = "../handshake" }
-# Ends a replicator when its peer goes away (with the handshake above). Drop once released.
-hypercore-protocol = { path = "../protocol" }
-# Same udx as the hyperswarm workspace, which patches in the local checkout.
-udx = { path = "../async-udx" }
 # feed-rs 3.1 plus fixes not yet upstream: MM:SS itunes:duration (feed-rs/feed-rs#331), and
 # iTunes duration/image kept without an iTunes title
 feed-rs = { git = "https://github.com/cowlicks/feed-rs", branch = "hrss-changes" }

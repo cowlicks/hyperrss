@@ -33,7 +33,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 # For the app-mode test, which follows a real writer over an isolated DHT using the aggregator's
 # shared test helpers.
-corestore = { path = "../../store" }
+corestore = "0.1.0"
 futures-lite = "2"
-hyperdht = { path = "../../swarm/hdht" }
+hyperdht = "0.2.0"
 tempfile = "3.10.0"
