@@ -266,6 +266,134 @@ pub struct ImportReport {
     pub metadata_updated: bool,
 }
 
+/// What [`preview_source`] found in a source feed: what importing it would bring in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourcePreview {
+    /// The source feed's URL.
+    pub source_url: String,
+    pub title: Option<String>,
+    /// The source feed's description, usually HTML. Untrusted.
+    pub description: Option<String>,
+    /// The source feed's website.
+    pub link: Option<String>,
+    /// The image an import would store as the feed's artwork, on the source's host.
+    pub artwork_url: Option<String>,
+    /// Every entry, newest first: the order in which [`ImportOptions::max_new_items`] takes them.
+    pub entries: Vec<SourceEntryPreview>,
+}
+
+/// One entry of a [`SourcePreview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceEntryPreview {
+    pub title: Option<String>,
+    /// When it was published, as RFC 3339, as an import would record it.
+    pub published: Option<String>,
+    /// How long its media plays, in whole seconds (`<itunes:duration>`, Media RSS `duration`).
+    pub duration_seconds: Option<u64>,
+    /// How many files an import would download as its enclosures (podcast audio, video). Not
+    /// counted: its image, and the media in its HTML.
+    pub media_files: usize,
+    /// Their total size as the source declares it, or `None` if any is undeclared. Declared
+    /// sizes are often approximate.
+    pub declared_media_bytes: Option<u64>,
+}
+
+/// Fetch the feed at `source_url` and describe what importing it would bring in, without importing
+/// anything. Entries are ordered, and enclosures found, exactly as [`RssImporter`] does, so the
+/// newest `max_new_items` here are the ones an import would take. Also the check that a URL is a
+/// feed before importing it.
+///
+/// # Errors
+/// [`ImportError::Download`] if it cannot be fetched (including an HTTP error status), and
+/// [`ImportError::Parse`] if it is not a feed.
+pub async fn preview_source(
+    source_url: &str,
+    options: &ImportOptions,
+) -> Result<SourcePreview, ImportError> {
+    let body = download_with_content_type(&http_client(options)?, source_url)
+        .await?
+        .0;
+    preview_of_source_body(&body, source_url)
+}
+
+/// [`preview_source`] of a source feed already fetched.
+fn preview_of_source_body(body: &[u8], source_url: &str) -> Result<SourcePreview, ImportError> {
+    let source = parse_source_feed(body, source_url)?;
+    let entries = entries_newest_first(&source)
+        .into_iter()
+        .map(|entry| {
+            let enclosures = enclosures(entry, &source.feed_type);
+            SourceEntryPreview {
+                title: entry.title.as_ref().map(|text| text.content.clone()),
+                published: entry.published.as_ref().map(rfc3339_utc),
+                duration_seconds: entry_duration(entry).map(|duration| duration.as_secs()),
+                media_files: enclosures.len(),
+                declared_media_bytes: enclosures
+                    .iter()
+                    .map(|enclosure| enclosure.declared_bytes)
+                    .sum(),
+            }
+        })
+        .collect();
+    Ok(SourcePreview {
+        source_url: source_url.to_string(),
+        title: source.title.as_ref().map(|text| text.content.clone()),
+        description: source.description.as_ref().map(|text| text.content.clone()),
+        link: source.links.first().map(|link| link.href.clone()),
+        artwork_url: feed_image_url(&source, body, source_url),
+        entries,
+    })
+}
+
+/// The HTTP client for downloads, with `options`' timeouts.
+fn http_client(options: &ImportOptions) -> Result<reqwest::Client, ImportError> {
+    reqwest::Client::builder()
+        .connect_timeout(options.connect_timeout)
+        .read_timeout(options.read_timeout)
+        .build()
+        .map_err(ImportError::HttpClient)
+}
+
+/// The body at `url`, and the `Content-Type` the server sent with it.
+async fn download_with_content_type(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(Vec<u8>, Option<String>), ImportError> {
+    let to_error = |source| ImportError::Download {
+        url: url.to_string(),
+        source,
+    };
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(to_error)?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|content_type| content_type.to_str().ok())
+        .map(ToString::to_string);
+    let bytes = response.bytes().await.map_err(to_error)?.to_vec();
+    Ok((bytes, content_type))
+}
+
+/// The source feed's image: its channel-level `<itunes:image>`, otherwise its RSS `<image>` or
+/// Atom logo.
+fn feed_image_url(source: &SourceFeed, source_body: &[u8], source_url: &str) -> Option<String> {
+    channel_itunes_image_url(source_body, source_url)
+        .or_else(|| source.logo.as_ref().map(|logo| logo.uri.clone()))
+}
+
+/// How long `entry`'s media plays: `<itunes:duration>` or Media RSS `duration`.
+fn entry_duration(entry: &Entry) -> Option<Duration> {
+    entry.media.iter().find_map(|media| {
+        media
+            .duration
+            .or_else(|| media.content.iter().find_map(|content| content.duration))
+    })
+}
+
 /// Imports one source feed into a writer [`Peer`]'s feed. See the [crate docs](crate).
 #[derive(Debug)]
 pub struct RssImporter<'peer> {
@@ -296,11 +424,7 @@ impl<'peer> RssImporter<'peer> {
         if !peer.is_writer() {
             return Err(ImportError::NotWriter);
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(options.connect_timeout)
-            .read_timeout(options.read_timeout)
-            .build()
-            .map_err(ImportError::HttpClient)?;
+        let http = http_client(&options)?;
         check_feed_kind(peer).await?;
         let imported_source_ids = imported_source_ids(peer).await?;
         debug!(
@@ -359,24 +483,7 @@ impl<'peer> RssImporter<'peer> {
         &self,
         url: &str,
     ) -> Result<(Vec<u8>, Option<String>), ImportError> {
-        let to_error = |source| ImportError::Download {
-            url: url.to_string(),
-            source,
-        };
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(to_error)?;
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|content_type| content_type.to_str().ok())
-            .map(ToString::to_string);
-        let bytes = response.bytes().await.map_err(to_error)?.to_vec();
-        Ok((bytes, content_type))
+        download_with_content_type(&self.http, url).await
     }
 
     /// Set the feed's metadata from `source`, unless it is already that. Returns whether it
@@ -386,9 +493,7 @@ impl<'peer> RssImporter<'peer> {
         source: &SourceFeed,
         source_body: &[u8],
     ) -> Result<bool, ImportError> {
-        let image_url = channel_itunes_image_url(source_body, &self.source_url)
-            .or_else(|| source.logo.as_ref().map(|logo| logo.uri.clone()));
-        let image = match image_url {
+        let image = match feed_image_url(source, source_body, &self.source_url) {
             Some(url) => self.store_file_if_downloadable(&url).await?,
             None => None,
         };
@@ -439,9 +544,12 @@ impl<'peer> RssImporter<'peer> {
         entry: &Entry,
         source_feed_type: &FeedType,
     ) -> Result<FeedItem, ImportError> {
-        let mut enclosures = Vec::new();
-        for (url, content_type) in enclosure_urls(entry, source_feed_type) {
-            enclosures.push(self.store_enclosure(url, content_type).await?);
+        let mut stored_enclosures = Vec::new();
+        for enclosure in enclosures(entry, source_feed_type) {
+            stored_enclosures.push(
+                self.store_enclosure(enclosure.url, enclosure.declared_content_type)
+                    .await?,
+            );
         }
         let image = match entry_image_url(entry) {
             Some(url) => self.store_file_if_downloadable(&url).await?,
@@ -468,7 +576,7 @@ impl<'peer> RssImporter<'peer> {
             link: entry.links.first().map(|link| link.href.clone()),
             summary,
             content,
-            enclosures,
+            enclosures: stored_enclosures,
             image,
             duration_seconds: entry
                 .media
@@ -771,22 +879,35 @@ fn entries_newest_first(source: &SourceFeed) -> Vec<&Entry> {
     entries
 }
 
-/// The URL and declared MIME type of each of `entry`'s enclosures, each URL once: RSS
+/// One of an entry's enclosures, as [`enclosures`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Enclosure {
+    url: String,
+    /// The MIME type the source declares, if any.
+    declared_content_type: Option<String>,
+    /// The size in bytes the source declares, if any.
+    declared_bytes: Option<u64>,
+}
+
+/// Each of `entry`'s enclosures, each URL once: RSS
 /// `<enclosure>`s and Media RSS content, which `feed-rs` puts in `entry.media`, then Atom
 /// `rel="enclosure"` links and JSON Feed attachments, which it leaves in `entry.links`. `feed-rs`
 /// gives an attachment no `rel`, only a type, which a JSON Feed item's other links lack; an Atom
 /// link can have a type whatever its `rel`, hence `source_feed_type`. Many
 /// podcast feeds list every episode both as an `<enclosure>` and as `<media:content>`. Images are
 /// left out: they are the entry's image (see [`entry_image_url`]), not something to play.
-fn enclosure_urls(entry: &Entry, source_feed_type: &FeedType) -> Vec<(String, Option<String>)> {
+fn enclosures(entry: &Entry, source_feed_type: &FeedType) -> Vec<Enclosure> {
     let from_media = entry
         .media
         .iter()
         .flat_map(|media| &media.content)
         .filter(|content| !is_image(content))
         .filter_map(|content| {
-            let url = content.url.as_ref()?.to_string();
-            Some((url, content.content_type.as_ref().map(ToString::to_string)))
+            Some(Enclosure {
+                url: content.url.as_ref()?.to_string(),
+                declared_content_type: content.content_type.as_ref().map(ToString::to_string),
+                declared_bytes: content.size,
+            })
         });
     let from_links = entry
         .links
@@ -795,11 +916,15 @@ fn enclosure_urls(entry: &Entry, source_feed_type: &FeedType) -> Vec<(String, Op
             FeedType::JSON => link.media_type.is_some(),
             _ => link.rel.as_deref() == Some("enclosure"),
         })
-        .map(|link| (link.href.clone(), link.media_type.clone()));
+        .map(|link| Enclosure {
+            url: link.href.clone(),
+            declared_content_type: link.media_type.clone(),
+            declared_bytes: link.length,
+        });
     let mut seen_urls = HashSet::new();
     from_media
         .chain(from_links)
-        .filter(|(url, _)| seen_urls.insert(url.clone()))
+        .filter(|enclosure| seen_urls.insert(enclosure.url.clone()))
         .collect()
 }
 
@@ -822,7 +947,7 @@ fn is_image(content: &MediaContent) -> bool {
     )
 }
 
-/// Every URL in `entry.media`'s content, each once, as [`enclosure_urls`] gave them before it left
+/// Every URL in `entry.media`'s content, each once, as [`enclosures`] gave them before it left
 /// out images and added links. Part of [`source_id`]'s hash for entries without an id, so it must
 /// not change: a different list would make those entries look new and import them again.
 fn media_content_urls_for_source_id(entry: &Entry) -> Vec<String> {
@@ -974,11 +1099,11 @@ mod test {
     fn media_content_images_are_the_entrys_image_not_enclosures() {
         let feed = parse(MEDIA_CONTENT_IMAGE_FEED);
         let entry = &feed.entries[0];
-        let enclosures: Vec<String> = enclosure_urls(entry, &feed.feed_type)
+        let enclosure_urls: Vec<String> = enclosures(entry, &feed.feed_type)
             .into_iter()
-            .map(|(url, _)| url)
+            .map(|enclosure| enclosure.url)
             .collect();
-        assert_eq!(enclosures, ["https://example.com/a.mp3"]);
+        assert_eq!(enclosure_urls, ["https://example.com/a.mp3"]);
         assert_eq!(
             entry_image_url(entry).as_deref(),
             Some("https://example.com/featured.jpg")
@@ -1010,22 +1135,24 @@ mod test {
             </entry></feed>"#,
         );
         assert_eq!(
-            enclosure_urls(&atom.entries[0], &atom.feed_type),
-            [(
-                "https://example.com/e.mp3".to_string(),
-                Some("audio/mpeg".to_string())
-            )]
+            enclosures(&atom.entries[0], &atom.feed_type),
+            [Enclosure {
+                url: "https://example.com/e.mp3".to_string(),
+                declared_content_type: Some("audio/mpeg".to_string()),
+                declared_bytes: Some(1),
+            }]
         );
         let json_feed = parse(
             r#"{"version": "https://jsonfeed.org/version/1.1", "title": "J", "items": [{"id": "1",
             "content_text": "x", "attachments": [{"url": "https://example.com/j.mp3", "mime_type": "audio/mpeg"}]}]}"#,
         );
         assert_eq!(
-            enclosure_urls(&json_feed.entries[0], &json_feed.feed_type),
-            [(
-                "https://example.com/j.mp3".to_string(),
-                Some("audio/mpeg".to_string())
-            )]
+            enclosures(&json_feed.entries[0], &json_feed.feed_type),
+            [Enclosure {
+                url: "https://example.com/j.mp3".to_string(),
+                declared_content_type: Some("audio/mpeg".to_string()),
+                declared_bytes: None,
+            }]
         );
     }
 
@@ -1039,11 +1166,50 @@ mod test {
             <media:content url="https://example.com/a.mp3" fileSize="3" type="audio/mpeg"/>
             </item></channel></rss>"#,
         );
-        let urls: Vec<String> = enclosure_urls(&feed.entries[0], &feed.feed_type)
+        let urls: Vec<String> = enclosures(&feed.entries[0], &feed.feed_type)
             .into_iter()
-            .map(|(url, _)| url)
+            .map(|enclosure| enclosure.url)
             .collect();
         assert_eq!(urls, ["https://example.com/a.mp3"]);
+    }
+
+    /// Images are not media files; a size the source leaves out makes the entry's total unknown.
+    #[test]
+    fn a_preview_counts_media_files_and_their_declared_sizes() {
+        let rss = br#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+  <title>A podcast</title><link>https://example.com/</link><description>Episodes</description>
+  <item><guid>3</guid><title>No sizes</title><pubDate>Wed, 03 Jan 2024 00:00:00 GMT</pubDate>
+    <enclosure url="https://example.com/3.mp3" type="audio/mpeg"/></item>
+  <item><guid>1</guid><title>Text only</title><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>
+  <item><guid>2</guid><title>Audio and a cover</title><pubDate>Tue, 02 Jan 2024 00:00:00 GMT</pubDate>
+    <itunes:duration>1:02:03</itunes:duration>
+    <enclosure url="https://example.com/2.mp3" type="audio/mpeg" length="1000"/>
+    <enclosure url="https://example.com/2.jpg" type="image/jpeg" length="50"/></item>
+</channel></rss>"#;
+        let preview = preview_of_source_body(rss, "https://example.com/feed.xml").unwrap();
+        assert_eq!(preview.title.as_deref(), Some("A podcast"));
+        let summary: Vec<_> = preview
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.title.as_deref().unwrap(),
+                    entry.media_files,
+                    entry.declared_media_bytes,
+                    entry.duration_seconds,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("No sizes", 1, None, None),
+                ("Audio and a cover", 1, Some(1000), Some(3723)),
+                ("Text only", 0, Some(0), None),
+            ],
+            "newest first, as an import takes them"
+        );
     }
 
     #[test]
@@ -1053,13 +1219,13 @@ mod test {
             <enclosure url="https://example.com/a.mp3" length="3" type="audio/mpeg"/>
             </item></channel></rss>"#,
         );
-        let enclosures = enclosure_urls(&feed.entries[0], &feed.feed_type);
         assert_eq!(
-            enclosures,
-            [(
-                "https://example.com/a.mp3".to_string(),
-                Some("audio/mpeg".to_string())
-            )]
+            enclosures(&feed.entries[0], &feed.feed_type),
+            [Enclosure {
+                url: "https://example.com/a.mp3".to_string(),
+                declared_content_type: Some("audio/mpeg".to_string()),
+                declared_bytes: Some(3),
+            }]
         );
     }
 }

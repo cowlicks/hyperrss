@@ -13,15 +13,10 @@ license = "MIT OR Apache-2.0"
 hyperrss = { path = "../hyperrss" }
 hyperrss-aggregator = { path = "../aggregator" }
 hyperrss-aggregator-http = { path = "../aggregator-http" }
-# The app imports RSS feeds into feeds of its own (`imports`).
-hyperrss-import = { path = "../import" }
-futures = "0.3"
 axum = "0.8"
 feed-rs = "3.1"
 # The version feed-rs 3.1 uses, for its dates.
 jiff = "1"
-# A random name for each imported feed in the store.
-uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,6 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # For the app-mode test, which follows a real writer over an isolated DHT using the aggregator's
 # shared test helpers.
 corestore = "0.1.0"
+hyperrss-import = { path = "../import" }
 futures-lite = "2"
 hyperdht = "0.2.0"
 tempfile = "3.10.0"

@@ -17,12 +17,9 @@
 use std::{error::Error, net::SocketAddr, path::PathBuf, process::Command, sync::Arc};
 
 use hyperrss::{DhtConfig, Swarm};
-use hyperrss_aggregator::{Aggregator, AggregatorOptions};
+use hyperrss_aggregator::{Aggregator, AggregatorOptions, RssImports, RssImportsDriver};
 use hyperrss_aggregator_http::ServeOptions;
-use hyperrss_reader::{
-    ReaderMode, ReaderState, RssImports, RssImportsDriver, app_router, fetch_feed, http_client,
-    router,
-};
+use hyperrss_reader::{ReaderMode, ReaderState, app_router, fetch_feed, http_client, router};
 
 const USAGE: &str = "usage: hyperrss-reader <feed-url> [--listen <addr>] [--no-open]\n   \
      or: hyperrss-reader --storage <dir> [--bootstrap <addr>] [--listen <addr>] [--no-open]";
@@ -172,8 +169,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 storage_dir.display()
             );
             let aggregator = Arc::new(aggregator);
-            let (imports, imports_driver) =
-                RssImports::open(&storage_dir, aggregator.clone(), http_client.clone())?;
+            let (imports, imports_driver) = RssImports::open(aggregator.clone())?;
             let app = app_router(aggregator, imports, ServeOptions::default(), http_client);
             (app, Some(imports_driver))
         }

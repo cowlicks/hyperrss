@@ -28,6 +28,24 @@
 //!   ([`Aggregator::refresh_all`]), then the same body as `GET /api/feeds`. Takes up to about the
 //!   aggregator's open timeout plus its update and read timeouts.
 //!
+//! RSS imports, in [`import_routes`] only ([`RssImports`]). Errors are plain text:
+//!
+//! - `GET /api/imports`: every import of a followed feed and how it is going, as a list of
+//!   [`ImportStatus`].
+//! - `GET /api/imports/preview?source_url=https://…`: what importing that URL would bring in, as an
+//!   [`ImportPreview`], so the user can decide how many entries to take. Fetches the source;
+//!   creates nothing.
+//! - `POST /api/imports` with [`ImportSettings`], `{"source_url": "https://…", "max_new_items":
+//!   5}`: checks that the URL is a feed, creates the feed it is imported into, and starts
+//!   importing. `201` with an [`ImportStarted`], or `200` with `"newly_imported": false` if a
+//!   followed feed already imports that URL.
+//! - `PUT /api/imports/{feed_id}` with [`ImportSettings`]: changes an import's source URL or limit.
+//!   `200` with its [`ImportStatus`]; `404` if no followed feed has that id's import, `409` if
+//!   another import already has the URL.
+//!
+//! For all of them, `400` for a URL that is not http or https or a limit of 0, and `502` for a
+//! source that cannot be fetched or is not a feed.
+//!
 //! The JSON API has no authentication: anyone who can reach the server can follow and unfollow.
 //! Keep it on a loopback address (the binary's default) unless that is acceptable.
 //!
@@ -40,7 +58,8 @@
 //! An application that serves its own pages merges [`feed_routes`] into its [`Router`]. Those
 //! routes own the paths under `/feeds/` and `/api/` and nothing else, so the application keeps `/`
 //! and everything outside those. [`router`] is the standalone binary's: [`feed_routes`] plus the
-//! index.
+//! index. An application that runs [`RssImports`] (polling its driver) merges [`import_routes`]
+//! too.
 
 mod range;
 
@@ -52,11 +71,12 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use hyperrss::{BlobKey, GetOptions, Peer};
 use hyperrss_aggregator::{
-    Aggregator, AggregatorError, FeedStatus, RssDocumentError, rss_document,
+    Aggregator, AggregatorError, FeedStatus, ImportPreview, ImportSettings, ImportStarted,
+    ImportStatus, RssDocumentError, RssImportError, RssImports, rss_document,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -154,6 +174,16 @@ fn feed_routes_with_state(state: ServeState) -> Router {
         .merge(blob_routes_with_state(state))
 }
 
+/// The RSS import routes under `/api/imports`, for an application that runs `imports`' driver.
+/// See the [crate docs](crate).
+pub fn import_routes(imports: RssImports) -> Router {
+    Router::new()
+        .route("/api/imports", get(api_imports).post(api_start_import))
+        .route("/api/imports/preview", get(api_preview_import))
+        .route("/api/imports/{feed_id}", put(api_update_import))
+        .with_state(imports)
+}
+
 /// The URL of a feed's directory on this server: its RSS document and files are under it.
 fn feed_base_url(options: &ServeOptions, headers: &HeaderMap, feed_id: &str) -> String {
     format!("{}/feeds/{feed_id}", origin(options, headers))
@@ -188,6 +218,25 @@ impl From<RssDocumentError> for HttpError {
         let status = match &error {
             RssDocumentError::NoMetadata => StatusCode::SERVICE_UNAVAILABLE,
             RssDocumentError::NotAnRssFeed(_) => StatusCode::NOT_FOUND,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self(status, error.to_string())
+    }
+}
+
+impl From<RssImportError> for HttpError {
+    fn from(error: RssImportError) -> Self {
+        let status = match &error {
+            RssImportError::NotAnHttpUrl { .. } | RssImportError::NoEntriesToImport => {
+                StatusCode::BAD_REQUEST
+            }
+            RssImportError::Source {
+                error: hyperrss_import::ImportError::HttpClient(_),
+                ..
+            } => StatusCode::INTERNAL_SERVER_ERROR,
+            RssImportError::Source { .. } => StatusCode::BAD_GATEWAY,
+            RssImportError::NotImported { .. } => StatusCode::NOT_FOUND,
+            RssImportError::AlreadyImported { .. } => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self(status, error.to_string())
@@ -341,6 +390,44 @@ async fn api_follow(
         StatusCode::OK
     };
     Ok((status, Json(FollowResponse { newly_followed })).into_response())
+}
+
+async fn api_imports(State(imports): State<RssImports>) -> Json<Vec<ImportStatus>> {
+    Json(imports.statuses())
+}
+
+/// The query of `GET /api/imports/preview`.
+#[derive(Debug, Deserialize)]
+struct PreviewQuery {
+    source_url: String,
+}
+
+async fn api_preview_import(
+    State(imports): State<RssImports>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Json<ImportPreview>, HttpError> {
+    Ok(Json(imports.preview(&query.source_url).await?))
+}
+
+async fn api_start_import(
+    State(imports): State<RssImports>,
+    Json(settings): Json<ImportSettings>,
+) -> Result<(StatusCode, Json<ImportStarted>), HttpError> {
+    let started = imports.start(settings).await?;
+    let status = if started.newly_imported {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(started)))
+}
+
+async fn api_update_import(
+    State(imports): State<RssImports>,
+    Path(feed_id): Path<String>,
+    Json(settings): Json<ImportSettings>,
+) -> Result<Json<ImportStatus>, HttpError> {
+    Ok(Json(imports.update(&feed_id, settings).await?))
 }
 
 /// `DELETE /api/feeds/{feed_id}`: unfollow a feed. `204 No Content`, or `404 Not Found` if it was

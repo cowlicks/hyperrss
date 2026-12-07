@@ -12,8 +12,8 @@
 //!
 //! The reader owns `/`, `/app.js`, `/style.css` and everything under `/reader/`. In the app, the
 //! aggregator's routes ([`feed_routes`]) own `/feeds/` and `/api/`; the reader only talks to them
-//! over HTTP, the way any client would. The one exception is importing RSS feeds
-//! (`/reader/imports`, [`crate::imports`]), which writes feeds of the aggregator's own.
+//! over HTTP, the way any client would. The aggregator's RSS imports ([`import_routes`]) are under
+//! `/api/imports`.
 //!
 //! In the app, `/reader/feed?feed_id=` reads the feed's RSS by calling the aggregator's routes
 //! in-process, as a request that never touches the network, so the app works the same whether its
@@ -29,12 +29,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use hyperrss_aggregator::Aggregator;
-use hyperrss_aggregator_http::{ServeOptions, feed_routes};
+use hyperrss_aggregator::{Aggregator, RssImports};
+use hyperrss_aggregator_http::{ServeOptions, feed_routes, import_routes};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
-use crate::{ReaderError, RssImports, fetch_feed, parse_feed};
+use crate::{ReaderError, fetch_feed, parse_feed};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
@@ -162,9 +162,9 @@ fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         )
 }
 
-/// The app: the reader's routes in [`ReaderMode::FollowedFeeds`] and `imports`' routes, merged
-/// with `aggregator`'s [`feed_routes`]. Serve them with `axum::serve`, and poll the imports'
-/// [`RssImportsDriver`](crate::RssImportsDriver) alongside.
+/// The app: the reader's routes in [`ReaderMode::FollowedFeeds`], merged with `aggregator`'s
+/// [`feed_routes`] and `imports`' [`import_routes`]. Serve them with `axum::serve`, and poll the
+/// imports' `RssImportsDriver` alongside.
 pub fn app_router(
     aggregator: Arc<Aggregator>,
     imports: RssImports,
@@ -178,7 +178,9 @@ pub fn app_router(
         },
         http_client,
     });
-    reader.merge(imports.routes()).merge(aggregator_routes)
+    reader
+        .merge(aggregator_routes)
+        .merge(import_routes(imports))
 }
 
 async fn static_file(content_type: &'static str, body: &'static str) -> Response {

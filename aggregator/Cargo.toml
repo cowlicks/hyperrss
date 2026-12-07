@@ -9,15 +9,17 @@ license = "MIT OR Apache-2.0"
 hyperrss = { path = "../hyperrss" }
 # For the RSS kinds' types (`RssFeedMetadata`, `RssItemData`, ...), which are defined there.
 hyperrss-import = { path = "../import" }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 corestore = "0.1.0"
 futures-lite = "2"
 serde_json = "1"
 thiserror = "1"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1.40"
 serde = { version = "1", features = ["derive"] }
 futures = "0.3"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 hyperdht = "0.2.0"

@@ -1,6 +1,6 @@
 // Two views, chosen by the URL's hash:
 // - #/ : the list of followed feeds (the app), from the aggregator's JSON API (/api/...), with
-//   the app's RSS imports (/reader/imports) shown on the feeds they import into.
+//   the aggregator's RSS imports (/api/imports) shown on the feeds they import into.
 // - #/feed/<feed id> : one feed's items, from /reader/feed, which reads the aggregator's RSS for it.
 //   What the aggregator holds is shown at once, then replaced by the feed as updated from its
 //   peers, with a placeholder item and a spinner at the top of its items while that is in flight.
@@ -53,6 +53,14 @@ function element(tag, properties = {}, children = []) {
 function formatDate(rfc3339) {
   const date = new Date(rfc3339);
   return Number.isNaN(date.getTime()) ? rfc3339 : date.toLocaleString();
+}
+
+// `h:mm:ss`, or `m:ss` under an hour, as the reader's FeedView writes `duration_text`.
+function formatDuration(totalSeconds) {
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
 }
 
 // The day only, for lists where the time of day is noise.
@@ -370,7 +378,7 @@ const IMPORT_POLL_MILLISECONDS = 3000;
 let importPollTimer = null;
 
 async function fetchImports() {
-  const imports = await callApi("GET", "/reader/imports");
+  const imports = await callApi("GET", "/api/imports");
   importsByFeedId = new Map(imports.map((feedImport) => [feedImport.feed_id, feedImport]));
 }
 
@@ -434,7 +442,7 @@ async function previewImport(event) {
   closeImportPreview();
   showListMessage(`Fetching ${sourceUrl}…`);
   try {
-    const preview = await callApi("GET", `/reader/imports/preview?source_url=${encodeURIComponent(sourceUrl)}`);
+    const preview = await callApi("GET", `/api/imports/preview?source_url=${encodeURIComponent(sourceUrl)}`);
     showListMessage("");
     renderImportPreview(preview);
   } catch (error) {
@@ -482,7 +490,7 @@ function chosenMediaText(chosen) {
 function renderPreviewEntry(entry) {
   const details = [
     entry.published ? formatDay(entry.published) : null,
-    entry.duration_text,
+    entry.duration_seconds != null ? formatDuration(entry.duration_seconds) : null,
     entry.media_files > 0 && entry.declared_media_bytes ? formatBytes(entry.declared_media_bytes) : null,
   ].filter(Boolean);
   return element("li", {}, [
@@ -507,8 +515,8 @@ function renderImportPreview(preview) {
       ]),
     ]),
   ]);
-  const description = preview.description_html
-    ? renderItemHtml(preview.description_html, preview.link || preview.source_url)
+  const description = preview.description
+    ? renderItemHtml(preview.description, preview.link || preview.source_url)
     : null;
 
   const countInput = element("input", {
@@ -567,7 +575,7 @@ function renderImportPreview(preview) {
     importButton.disabled = true;
     showListMessage(`Importing ${preview.title || preview.source_url}…`);
     try {
-      await callApi("POST", "/reader/imports", {
+      await callApi("POST", "/api/imports", {
         source_url: preview.source_url,
         max_new_items: countInput.value === "" ? null : Number(countInput.value),
       });
@@ -617,7 +625,7 @@ function openImportEditor(feedImport) {
     const urlChanged = sourceUrl !== feedImport.source_url;
     if (urlChanged) showListMessage(`Checking ${sourceUrl}…`);
     try {
-      await callApi("PUT", `/reader/imports/${encodeURIComponent(feedImport.feed_id)}`, {
+      await callApi("PUT", `/api/imports/${encodeURIComponent(feedImport.feed_id)}`, {
         source_url: sourceUrl,
         max_new_items: maxInput.value === "" ? null : Number(maxInput.value),
       });

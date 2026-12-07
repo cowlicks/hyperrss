@@ -120,9 +120,9 @@ when a source moves or a subscriber token changes. The source URLs stay in
 `rss_imports.json` in the storage directory, never in the feed, since they can be private (a paid
 podcast's carries a subscriber's token).
 
-The app runs an aggregator in the same process but reads feeds only through
-`hyperrss-aggregator-http`'s routes (`/feeds/`, `/api/`), as any client would; importing, which
-writes feeds of the aggregator's own, is the exception (`reader/src/imports.rs`). Rust parses each
+The app runs an aggregator in the same process and its RSS imports (`hyperrss_aggregator::RssImports`),
+and reaches both only through `hyperrss-aggregator-http`'s routes (`/feeds/`, `/api/`, including
+`/api/imports`), as any client would. Rust parses each
 feed into plain structs served as JSON at `/reader/feed`, and a static page in `reader/static/`
 renders them.
 

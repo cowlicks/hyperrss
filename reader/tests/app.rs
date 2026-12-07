@@ -8,9 +8,10 @@ use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use common::{Result, bootstrap_node, writer_with_an_episode};
 use hyperrss::{DhtConfig, Swarm};
+use hyperrss_aggregator::RssImports;
 use hyperrss_aggregator::{Aggregator, AggregatorOptions};
 use hyperrss_aggregator_http::ServeOptions;
-use hyperrss_reader::{RssImports, app_router, http_client};
+use hyperrss_reader::{app_router, http_client};
 use serde_json::Value;
 
 /// Serve the app, kept in `storage_dir`, on a loopback port, and run its imports. Returns the
@@ -24,8 +25,7 @@ async fn serve_app(bootstrap: SocketAddr, storage_dir: &Path) -> Result<String> 
         )
         .await?,
     );
-    let (imports, imports_driver) =
-        RssImports::open(storage_dir, aggregator.clone(), http_client()?)?;
+    let (imports, imports_driver) = RssImports::open(aggregator.clone())?;
     let app = app_router(aggregator, imports, ServeOptions::default(), http_client()?);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
@@ -104,7 +104,7 @@ async fn the_app_follows_refreshes_and_shows_a_feed() -> Result<()> {
     Ok(())
 }
 
-/// The import of `feed_id` as `GET /reader/imports` lists it, once `done` holds for it, waiting
+/// The import of `feed_id` as `GET /api/imports` lists it, once `done` holds for it, waiting
 /// up to 30 seconds.
 async fn wait_for_import(
     http: &reqwest::Client,
@@ -190,7 +190,7 @@ async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
     let storage = tempfile::tempdir()?;
     let origin = serve_app(bootstrap, storage.path()).await?;
     let http = test_client()?;
-    let imports_url = format!("{origin}/reader/imports");
+    let imports_url = format!("{origin}/api/imports");
 
     let (status, error) = post_json(
         &http,
@@ -285,7 +285,7 @@ async fn an_import_moves_to_a_new_source_url_and_keeps_its_feed() -> Result<()> 
     let storage = tempfile::tempdir()?;
     let origin = serve_app(bootstrap, storage.path()).await?;
     let http = test_client()?;
-    let imports_url = format!("{origin}/reader/imports");
+    let imports_url = format!("{origin}/api/imports");
 
     let original_url = format!("{source}/rss.xml");
     let (status, body) = post_json(
@@ -375,7 +375,7 @@ async fn an_import_is_previewed_before_anything_is_created() -> Result<()> {
     let storage = tempfile::tempdir()?;
     let origin = serve_app(bootstrap, storage.path()).await?;
     let http = test_client()?;
-    let imports_url = format!("{origin}/reader/imports");
+    let imports_url = format!("{origin}/api/imports");
     let source_url = format!("{source}/rss.xml");
     let preview_url = |url: &str| format!("{imports_url}/preview?source_url={url}");
 

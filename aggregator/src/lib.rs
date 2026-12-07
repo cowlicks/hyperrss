@@ -7,6 +7,9 @@
 //! ([`Aggregator::feed`]). [`rss_document`] renders a `hyperrss/rss-feed` feed as RSS 2.0 for
 //! existing podcast and feed apps.
 //!
+//! [`RssImports`] mirrors RSS feeds into feeds of the aggregator's own, which it follows,
+//! announces and serves like any other.
+//!
 //! This crate does no networking of its own beyond the swarm, and no HTTP. Serving feeds over HTTP
 //! (RSS documents, files with Range support, a JSON API) is `hyperrss-aggregator-http`'s job,
 //! which is also the standalone `hyperrss-aggregator` binary. An application may use that, or
@@ -22,6 +25,7 @@
 //!
 //! This is the Rust counterpart of JS hyper-rss's aggregator.
 
+mod imports;
 mod rss;
 mod status;
 
@@ -42,6 +46,10 @@ use thiserror::Error;
 use tokio::{sync::OnceCell, task::JoinHandle};
 use tracing::{debug, info, warn};
 
+pub use imports::{
+    IMPORTS_FILE, ImportPreview, ImportSettings, ImportStarted, ImportState, ImportStatus,
+    POLL_INTERVAL, RssImportError, RssImports, RssImportsDriver,
+};
 pub use rss::{RssDocumentError, rss_document};
 pub use status::{FeedStatus, FeedSummary, ItemSummary, LastUpdate};
 

@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 hyperrss = { path = "../hyperrss" }
 hyperrss-aggregator = { path = "../aggregator" }
+hyperrss-import = { path = "../import" }
 axum = "0.8"
 futures-lite = "2"
 serde = { version = "1", features = ["derive"] }
@@ -21,8 +22,6 @@ tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-# For the RSS kinds' types the tests write feeds with.
-hyperrss-import = { path = "../import" }
 corestore = "0.1.0"
 hyperdht = "0.2.0"
 reqwest = { version = "0.12", default-features = false }

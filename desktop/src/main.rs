@@ -25,13 +25,13 @@ use std::{
 
 use futures::channel::mpsc;
 use hyperrss::{DhtConfig, Swarm};
-use hyperrss_aggregator::{Aggregator, AggregatorOptions};
+use hyperrss_aggregator::{Aggregator, AggregatorOptions, RssImports, RssImportsDriver};
 use hyperrss_aggregator_http::{ServeOptions, blob_routes};
 use hyperrss_desktop::{
     SCHEME, SchemeRequest, blob_server_router, blob_server_token, scheme_origin,
     serve_scheme_requests,
 };
-use hyperrss_reader::{AppNotReady, RssImports, RssImportsDriver, app_not_ready_router};
+use hyperrss_reader::{AppNotReady, app_not_ready_router};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 const USAGE: &str =
@@ -236,8 +236,7 @@ async fn open_app(
         blob_server_host,
     );
     let http_client = hyperrss_reader::http_client()?;
-    let (imports, imports_driver) =
-        RssImports::open(&aggregator_dir, aggregator.clone(), http_client.clone())?;
+    let (imports, imports_driver) = RssImports::open(aggregator.clone())?;
     let router = hyperrss_reader::app_router(aggregator, imports, serve_options, http_client);
     Ok(App {
         router,
