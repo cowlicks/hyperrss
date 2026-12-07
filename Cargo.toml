@@ -11,3 +11,20 @@ resolver = "3"
 # feed-rs 3.1 plus fixes not yet upstream: MM:SS itunes:duration (feed-rs/feed-rs#331), and
 # iTunes duration/image kept without an iTunes title
 feed-rs = { git = "https://github.com/cowlicks/feed-rs", branch = "hrss-changes" }
+
+## Uncomment below to develop against local checkouts in parent directory This
+## layout is specific to my machine, tweak it to your own needs. Uncomment them
+## all together: a crate patched in alone pulls its own local dependencies,
+## which would then be a second copy beside the crates.io one (two `dht-rpc`s,
+## two `udx`s), and the types would not match.
+#hypercore = { path = "../core" }
+#hypercore_handshake = { path = "../handshake" }
+#hypercore-protocol = { path = "../protocol" }
+#corestore = { path = "../store" }
+#hyperbee = { path = "../bee" }
+#hyperblobs = { path = "../blobs" }
+#dht-rpc = { path = "../swarm/rpc" }
+#hyperdht = { path = "../swarm/hdht" }
+#hyperswarm = { path = "../swarm/swarm" }
+#udx = { path = "../async-udx" }
+#udx-udp = { path = "../async-udx/udx-udp" }
