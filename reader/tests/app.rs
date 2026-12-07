@@ -365,3 +365,59 @@ async fn an_import_moves_to_a_new_source_url_and_keeps_its_feed() -> Result<()> 
     assert_eq!(status, 409, "{body}");
     Ok(())
 }
+
+/// The preview of an import: the source's title and entries, newest first, before anything is
+/// created; then, once it is imported, which feed already imports it. Bad URLs are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_is_previewed_before_anything_is_created() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let source = serve_source_feeds().await?;
+    let storage = tempfile::tempdir()?;
+    let origin = serve_app(bootstrap, storage.path()).await?;
+    let http = test_client()?;
+    let imports_url = format!("{origin}/reader/imports");
+    let source_url = format!("{source}/rss.xml");
+    let preview_url = |url: &str| format!("{imports_url}/preview?source_url={url}");
+
+    let (status, preview) = get_json(&http, &preview_url(&source_url)).await?;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["source_url"], source_url.as_str());
+    assert_eq!(preview["title"], "A source blog");
+    assert_eq!(preview["already_imported_into"], Value::Null);
+    let titles: Vec<&str> = preview["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        titles,
+        ["Post 3", "Post 2", "Post 1"],
+        "newest first: {preview}"
+    );
+    let (_, followed) = get_json(&http, &format!("{origin}/api/feeds")).await?;
+    assert_eq!(followed, serde_json::json!([]), "a preview creates nothing");
+
+    let (status, body) = post_json(
+        &http,
+        &imports_url,
+        serde_json::json!({"source_url": source_url, "max_new_items": 1}),
+    )
+    .await?;
+    assert_eq!(status, 201, "{body}");
+    let feed_id = serde_json::from_str::<Value>(&body)?["feed_id"].clone();
+    let (_, preview) = get_json(&http, &preview_url(&source_url)).await?;
+    assert_eq!(preview["already_imported_into"], feed_id, "{preview}");
+
+    let response = http
+        .get(preview_url("ftp://example.com/rss.xml"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 400);
+    let response = http
+        .get(preview_url(&format!("{source}/not-a-feed")))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 502);
+    Ok(())
+}

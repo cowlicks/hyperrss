@@ -5,6 +5,10 @@
 //!
 //! - `GET /reader/imports`: every import of a followed feed and how it is going, as a list of
 //!   [`ImportStatus`].
+//! - `GET /reader/imports/preview?source_url=https://…`: what importing that URL would bring in,
+//!   as an [`ImportPreview`], so the user can decide how many entries to take. Fetches the
+//!   source; creates nothing. `400 Bad Request` for a URL that is not http or https, `502 Bad
+//!   Gateway` for one that cannot be fetched or is not a feed.
 //! - `POST /reader/imports` with `{"source_url": "https://…", "max_new_items": 5}`: checks that the
 //!   URL is a feed, creates the feed it is imported into, and starts importing. `max_new_items` is
 //!   how many of the newest entries each poll imports at most, so on the first poll it is how much
@@ -39,7 +43,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path as UrlPath, State},
+    extract::{Path as UrlPath, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -52,7 +56,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use crate::{ReaderError, fetch_feed, server::error_with_sources};
+use crate::{EnclosureDisplay, FeedView, ReaderError, fetch_feed, server::error_with_sources};
 
 /// How often each imported source feed is fetched again for new entries.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -81,6 +85,71 @@ pub enum RssImportsError {
         #[source]
         source: serde_json::Error,
     },
+}
+
+/// What importing a source feed would bring in, as `GET /reader/imports/preview` describes it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportPreview {
+    /// The source feed's URL, as it would be saved.
+    pub source_url: String,
+    pub title: Option<String>,
+    /// The source feed's description, as HTML. Untrusted: see the page's `renderItemHtml`.
+    pub description_html: Option<String>,
+    /// The source feed's website.
+    pub link: Option<String>,
+    /// The source feed's artwork, on its own host.
+    pub artwork_url: Option<String>,
+    /// The followed feed that already imports this URL, if one does.
+    pub already_imported_into: Option<String>,
+    /// Every entry, newest first, which is the order the newest `max_new_items` are taken in.
+    pub entries: Vec<PreviewEntry>,
+}
+
+/// One entry of an [`ImportPreview`].
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewEntry {
+    pub title: Option<String>,
+    /// When it was published, as RFC 3339.
+    pub published: Option<String>,
+    /// How long its media plays, as `h:mm:ss` or `m:ss`.
+    pub duration_text: Option<String>,
+    /// How many media files (enclosures that are not images) importing it would download.
+    pub media_files: usize,
+    /// Their total size as the source declares it, or `None` if any size is undeclared. Declared
+    /// sizes are often approximate.
+    pub declared_media_bytes: Option<u64>,
+}
+
+impl ImportPreview {
+    fn of(feed: FeedView, already_imported_into: Option<String>) -> Self {
+        let entries = feed
+            .items
+            .into_iter()
+            .map(|item| {
+                let media: Vec<_> = item
+                    .enclosures
+                    .iter()
+                    .filter(|enclosure| enclosure.display_as != EnclosureDisplay::Image)
+                    .collect();
+                PreviewEntry {
+                    title: item.title,
+                    published: item.published,
+                    duration_text: item.duration_text,
+                    media_files: media.len(),
+                    declared_media_bytes: media.iter().map(|enclosure| enclosure.byte_length).sum(),
+                }
+            })
+            .collect();
+        Self {
+            source_url: feed.feed_url,
+            title: feed.title,
+            description_html: feed.description_html,
+            link: feed.link,
+            artwork_url: feed.artwork_url,
+            already_imported_into,
+            entries,
+        }
+    }
 }
 
 /// One import as remembered in [`IMPORTS_FILE`]: which feed it writes, and its settings.
@@ -208,6 +277,7 @@ impl RssImports {
     pub(crate) fn routes(self) -> Router {
         Router::new()
             .route("/reader/imports", get(list_imports).post(start_import))
+            .route("/reader/imports/preview", get(preview_import))
             .route("/reader/imports/{feed_id}", put(update_import))
             .with_state(self)
     }
@@ -373,13 +443,18 @@ async fn list_imports(State(imports): State<RssImports>) -> Json<Vec<ImportStatu
 
 /// The trimmed source URL of `new_import`, or the `400 Bad Request` refusing it.
 fn checked_import_settings(new_import: &NewImport) -> Result<String, (StatusCode, String)> {
-    let source_url = new_import.source_url.trim();
     if new_import.max_new_items == Some(0) {
         return Err((
             StatusCode::BAD_REQUEST,
             "import at least one entry, or no limit to import every entry".to_string(),
         ));
     }
+    checked_source_url(&new_import.source_url)
+}
+
+/// `source_url` trimmed, or the `400 Bad Request` refusing it if it is not http or https.
+fn checked_source_url(source_url: &str) -> Result<String, (StatusCode, String)> {
+    let source_url = source_url.trim();
     if !reqwest::Url::parse(source_url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -389,18 +464,46 @@ fn checked_import_settings(new_import: &NewImport) -> Result<String, (StatusCode
     Ok(source_url.to_string())
 }
 
+/// The query of `GET /reader/imports/preview`.
+#[derive(Debug, Deserialize)]
+struct PreviewQuery {
+    source_url: String,
+}
+
+/// `GET /reader/imports/preview`. See the [module docs](self).
+async fn preview_import(
+    State(imports): State<RssImports>,
+    Query(query): Query<PreviewQuery>,
+) -> Response {
+    let shared = &imports.shared;
+    let source_url = match checked_source_url(&query.source_url) {
+        Ok(source_url) => source_url,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match fetch_feed(&shared.http_client, &source_url).await {
+        Ok(feed) => {
+            let already_imported_into = shared.followed_import_of(&source_url);
+            Json(ImportPreview::of(feed, already_imported_into)).into_response()
+        }
+        Err(error) => feed_fetch_refusal(&error).into_response(),
+    }
+}
+
+/// The status and plain-text body for a source feed that could not be fetched or parsed.
+fn feed_fetch_refusal(error: &ReaderError) -> (StatusCode, String) {
+    let status = match error {
+        ReaderError::HttpClient(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    (status, error_with_sources(error))
+}
+
 /// Fetch `source_url` to check that it is a feed, before anything is changed, so a mistyped URL
 /// leaves nothing behind.
 async fn check_is_a_feed(shared: &Shared, source_url: &str) -> Result<(), (StatusCode, String)> {
     fetch_feed(&shared.http_client, source_url)
         .await
-        .map_err(|error| {
-            let status = match error {
-                ReaderError::HttpClient(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            (status, error_with_sources(&error))
-        })
+        .map_err(|error| feed_fetch_refusal(&error))
         .map(|_feed| ())
 }
 
@@ -557,4 +660,47 @@ fn write_saved_imports(path: &Path, imports: &[ImportStatus]) -> std::io::Result
 /// Take a lock, ignoring poisoning: the data stays usable after a panic elsewhere.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_feed;
+
+    /// Images are not media files; a size the source leaves out makes the entry's total unknown.
+    #[test]
+    fn a_preview_counts_media_files_and_their_declared_sizes() {
+        let rss = br#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+  <title>A podcast</title><link>https://example.com/</link><description>Episodes</description>
+  <item><guid>3</guid><title>No sizes</title>
+    <enclosure url="https://example.com/3.mp3" type="audio/mpeg"/></item>
+  <item><guid>2</guid><title>Audio and a cover</title><itunes:duration>1:02:03</itunes:duration>
+    <enclosure url="https://example.com/2.mp3" type="audio/mpeg" length="1000"/>
+    <enclosure url="https://example.com/2.jpg" type="image/jpeg" length="50"/></item>
+  <item><guid>1</guid><title>Text only</title></item>
+</channel></rss>"#;
+        let feed = parse_feed(rss, "https://example.com/feed.xml").unwrap();
+        let preview = ImportPreview::of(feed, None);
+        let summary: Vec<_> = preview
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.title.as_deref().unwrap(),
+                    entry.media_files,
+                    entry.declared_media_bytes,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("No sizes", 1, None),
+                ("Audio and a cover", 1, Some(1000)),
+                ("Text only", 0, Some(0)),
+            ]
+        );
+        assert_eq!(preview.entries[1].duration_text.as_deref(), Some("1:02:03"));
+    }
 }

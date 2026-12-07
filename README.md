@@ -108,9 +108,11 @@ went, and opens to its items. On startup the list shows what is stored, then ref
 Only one app or aggregator at a time can use a storage directory: a second one fails to start
 and says the directory is in use.
 
-It can also publish: give **Import an RSS feed** a feed's URL and how many of its newest entries
-to take (default 5; older ones are skipped for good, and an empty number takes every entry), and
-the app mirrors it, media included, into a feed of its own that it follows, announces and serves,
+It can also publish: give **Import an RSS feed** a feed's URL and **Preview** shows what it holds
+(its entries, newest first, with their dates, durations and media sizes). Choose how many of the
+newest entries to take (default 5; older ones are skipped for good, and an empty number takes
+every entry), and the preview marks them and adds up their download. **Import** and the app
+mirrors it, media included, into a feed of its own that it follows, announces and serves,
 so others can follow it by its id. It checks the source for new entries every 10 minutes while
 open, and keeps importing across restarts until the feed is unfollowed. **Edit import** on the feed
 changes its source URL or how many entries it takes; the feed keeps its id, so followers keep it

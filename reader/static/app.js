@@ -55,6 +55,12 @@ function formatDate(rfc3339) {
   return Number.isNaN(date.getTime()) ? rfc3339 : date.toLocaleString();
 }
 
+// The day only, for lists where the time of day is noise.
+function formatDay(rfc3339) {
+  const date = new Date(rfc3339);
+  return Number.isNaN(date.getTime()) ? rfc3339 : date.toLocaleDateString();
+}
+
 function formatBytes(byteLength) {
   if (byteLength == null) return null;
   const units = ["B", "KB", "MB", "GB"];
@@ -416,28 +422,168 @@ async function follow(event) {
   }
 }
 
-async function importFeed(event) {
+// --- Importing: preview a source feed, choose how much of it to take, import ---------------------
+
+// The import form's submit: fetch what importing the URL would bring in, and show it.
+async function previewImport(event) {
   event.preventDefault();
-  const urlInput = document.getElementById("import-source-url");
-  const maxInput = document.getElementById("import-max-new-items");
-  const sourceUrl = urlInput.value.trim();
+  const sourceUrl = document.getElementById("import-source-url").value.trim();
   if (!sourceUrl) return;
-  const maxNewItems = maxInput.value === "" ? null : Number(maxInput.value);
   const button = event.target.querySelector("button[type=submit]");
   button.disabled = true;
-  showListMessage(`Checking ${sourceUrl}…`);
+  closeImportPreview();
+  showListMessage(`Fetching ${sourceUrl}…`);
   try {
-    const result = await callApi("POST", "/reader/imports", { source_url: sourceUrl, max_new_items: maxNewItems });
-    urlInput.value = "";
-    showListMessage(result.newly_imported
-      ? "Importing. Its entries appear below as they are imported; a podcast's take a few minutes."
-      : "That feed is already imported.");
-    await showFeedList();
+    const preview = await callApi("GET", `/reader/imports/preview?source_url=${encodeURIComponent(sourceUrl)}`);
+    showListMessage("");
+    renderImportPreview(preview);
   } catch (error) {
-    showListMessage(`Could not import it: ${error.message || error}`, true);
+    showListMessage(`Could not preview it: ${error.message || error}`, true);
   } finally {
     button.disabled = false;
   }
+}
+
+function closeImportPreview() {
+  const section = document.getElementById("import-preview");
+  section.hidden = true;
+  section.replaceChildren();
+}
+
+// How many entries the preview starts with chosen, when the source has more.
+const DEFAULT_PREVIEW_CHOICE = 5;
+// How many entries the preview lists before "Show all".
+const PREVIEW_ENTRIES_SHOWN = 20;
+
+// "N entries · newest <date> · oldest <date>"
+function previewSummary(entries) {
+  const parts = [`${entries.length} entr${entries.length === 1 ? "y" : "ies"}`];
+  const dates = entries.map((entry) => entry.published).filter(Boolean);
+  if (dates.length > 0) {
+    parts.push(`newest ${formatDay(dates[0])}`);
+    if (dates.length > 1) parts.push(`oldest ${formatDay(dates[dates.length - 1])}`);
+  }
+  return parts.join(" · ");
+}
+
+// What the chosen entries download: "3 media files, about 210 MB", noting undeclared sizes.
+function chosenMediaText(chosen) {
+  const files = chosen.reduce((sum, entry) => sum + entry.media_files, 0);
+  if (files === 0) return "no media files";
+  const declared = chosen.filter((entry) => entry.declared_media_bytes != null);
+  const bytes = declared.reduce((sum, entry) => sum + entry.declared_media_bytes, 0);
+  const undeclared = chosen.filter((entry) => entry.media_files > 0 && entry.declared_media_bytes == null).length;
+  let text = `${files} media file${files === 1 ? "" : "s"}`;
+  if (bytes > 0) text += `, about ${formatBytes(bytes)}`;
+  if (undeclared > 0) text += ` (${undeclared} entr${undeclared === 1 ? "y" : "ies"} of unknown size)`;
+  return text;
+}
+
+function renderPreviewEntry(entry) {
+  const details = [
+    entry.published ? formatDay(entry.published) : null,
+    entry.duration_text,
+    entry.media_files > 0 && entry.declared_media_bytes ? formatBytes(entry.declared_media_bytes) : null,
+  ].filter(Boolean);
+  return element("li", {}, [
+    element("span", { className: "preview-entry-title", textContent: entry.title || "(untitled)" }),
+    details.length > 0 ? element("span", { className: "meta", textContent: details.join(" · ") }) : null,
+  ]);
+}
+
+function renderImportPreview(preview) {
+  const section = document.getElementById("import-preview");
+  const entries = preview.entries;
+  const artwork = preview.artwork_url
+    ? element("img", { className: "feed-row-artwork", src: preview.artwork_url, alt: "" })
+    : element("div", { className: "feed-row-artwork placeholder" });
+  const header = element("header", { className: "preview-header" }, [
+    artwork,
+    element("div", {}, [
+      element("h2", { textContent: preview.title || "(untitled feed)" }),
+      element("p", { className: "meta" }, [
+        preview.link ? element("a", { href: preview.link, target: "_blank", textContent: preview.link }) : null,
+        element("span", { textContent: previewSummary(entries) }),
+      ]),
+    ]),
+  ]);
+  const description = preview.description_html
+    ? renderItemHtml(preview.description_html, preview.link || preview.source_url)
+    : null;
+
+  const countInput = element("input", {
+    type: "number", min: 1, max: Math.max(entries.length, 1),
+    value: Math.min(DEFAULT_PREVIEW_CHOICE, entries.length),
+    title: "How many of the newest entries to import. Empty imports every entry.",
+  });
+  const mediaText = element("span", { className: "meta" });
+  const importButton = element("button", { type: "submit", textContent: "Import" });
+  const cancelButton = element("button", { type: "button", textContent: "Cancel" });
+  const list = element("ol", { className: "preview-entries" });
+  let showingAll = entries.length <= PREVIEW_ENTRIES_SHOWN;
+  const showAllButton = element("button", {
+    type: "button", className: "link-button", textContent: `Show all ${entries.length} entries`, hidden: showingAll,
+  });
+
+  // The newest `count` entries are the ones taken; empty means all of them.
+  const chosenCount = () => (countInput.value === "" ? entries.length : Math.max(0, Number(countInput.value)));
+  const update = () => {
+    const count = chosenCount();
+    mediaText.textContent = `Takes ${Math.min(count, entries.length)} of ${entries.length}: ${chosenMediaText(entries.slice(0, count))}`;
+    const shown = showingAll ? entries : entries.slice(0, PREVIEW_ENTRIES_SHOWN);
+    list.replaceChildren(...shown.map((entry, index) => {
+      const row = renderPreviewEntry(entry);
+      row.classList.toggle("chosen", index < count);
+      return row;
+    }));
+  };
+  countInput.addEventListener("input", update);
+  showAllButton.addEventListener("click", () => {
+    showingAll = true;
+    showAllButton.hidden = true;
+    update();
+  });
+  cancelButton.addEventListener("click", closeImportPreview);
+
+  const alreadyImported = preview.already_imported_into
+    ? element("p", { className: "meta problem" }, [
+      "A feed you follow already imports this URL. ",
+      element("a", { href: `#/feed/${preview.already_imported_into}`, textContent: "Open it" }),
+    ])
+    : null;
+  importButton.disabled = Boolean(preview.already_imported_into) || entries.length === 0;
+  const form = element("form", { className: "preview-choice" }, [
+    element("div", { className: "follow-row" }, [
+      element("label", {}, ["Import the newest ", countInput]),
+      importButton,
+      cancelButton,
+    ]),
+    mediaText,
+    element("p", { className: "meta", textContent:
+      "Older entries are skipped. New entries are checked for every 10 minutes while the app is open." }),
+  ]);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    importButton.disabled = true;
+    showListMessage(`Importing ${preview.title || preview.source_url}…`);
+    try {
+      await callApi("POST", "/reader/imports", {
+        source_url: preview.source_url,
+        max_new_items: countInput.value === "" ? null : Number(countInput.value),
+      });
+      document.getElementById("import-source-url").value = "";
+      closeImportPreview();
+      showListMessage("Importing. Its entries appear below as they are imported; a podcast's take a few minutes.");
+      await showFeedList();
+    } catch (error) {
+      showListMessage(`Could not import it: ${error.message || error}`, true);
+      importButton.disabled = false;
+    }
+  });
+
+  section.replaceChildren(...[header, description, alreadyImported, form, list, showAllButton].filter(Boolean));
+  update();
+  section.hidden = false;
 }
 
 // The import whose source URL and limit are being edited: `{ feedId, form }`. The form is kept
@@ -569,7 +715,7 @@ async function start() {
   document.getElementById("reload-button").addEventListener("click", () => showFeed(shownFeedId));
   document.getElementById("refresh-all-button").addEventListener("click", refreshAll);
   document.getElementById("follow-form").addEventListener("submit", follow);
-  document.getElementById("import-form").addEventListener("submit", importFeed);
+  document.getElementById("import-form").addEventListener("submit", previewImport);
   window.addEventListener("hashchange", route);
   route();
   // The list first shows what is stored, then every feed's newest items once fetched.
