@@ -95,3 +95,29 @@ button:disabled { opacity: 0.6; cursor: progress; }
 @media (max-width: 30rem) {
   .feed-row { flex-direction: column; }
 }
+
+/* A thin bar across the top of the window while a feed is being updated from its peers. */
+#feed-loading {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  overflow: hidden;
+  background: var(--border);
+  z-index: 10;
+}
+#feed-loading[hidden] { display: none; }
+#feed-loading::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 30%;
+  background: var(--accent);
+  animation: feed-loading-slide 1.2s ease-in-out infinite;
+}
+@keyframes feed-loading-slide {
+  from { left: -30%; }
+  to { left: 100%; }
+}

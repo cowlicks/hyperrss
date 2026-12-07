@@ -9,7 +9,9 @@
 //!
 //! - `GET /`: the followed feeds and their RSS URLs, as plain text. Only in [`router`].
 //! - `GET /feeds/{feed_id}/rss.xml`: a feed as RSS 2.0 ([`rss_document`]), with its own URL as
-//!   `Content-Location`.
+//!   `Content-Location`. Fetches the feed's newest state from its peers first, waiting up to the
+//!   aggregator's update timeout; with `?update_from_peers=false` it serves only what is held,
+//!   at once.
 //! - `GET /feeds/{feed_id}/blobs/{blob_key}`: a file's bytes, by its blob key (its SHA-256). The
 //!   feed stores blob references, `hyperrss-blob:<blob_key>`, which the RSS document turns into
 //!   these URLs. What is at one of these URLs never changes.
@@ -47,7 +49,7 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -354,14 +356,31 @@ async fn api_unfollow(
     }
 }
 
+/// The query of `GET /feeds/{feed_id}/rss.xml`.
+#[derive(Debug, Deserialize)]
+struct FeedRssQuery {
+    /// Fetch the feed's newest state from its peers before serving it. Defaults to `true`, so a
+    /// podcast app polling the feed gets new episodes; `false` serves what is held without
+    /// waiting on the network.
+    #[serde(default = "update_from_peers_by_default")]
+    update_from_peers: bool,
+}
+
+fn update_from_peers_by_default() -> bool {
+    true
+}
+
 async fn feed_rss(
     State(state): State<ServeState>,
     Path(feed_id): Path<String>,
+    Query(query): Query<FeedRssQuery>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
-    let peer = state.aggregator.feed(&feed_id).await?;
-    // So episodes published since the last request show up.
-    state.aggregator.update_feed(&feed_id, &peer).await;
+    let peer = state.aggregator.feed_without_updating(&feed_id).await?;
+    if query.update_from_peers {
+        // So episodes published since the last request show up.
+        state.aggregator.update_feed(&feed_id, &peer).await;
+    }
     let feed_base = feed_base_url(&state.options, &headers, &feed_id);
     let feed_url = format!("{feed_base}/rss.xml");
     let blob_url_for = |blob_key: &BlobKey| blob_url(&state.options, &headers, &feed_id, blob_key);

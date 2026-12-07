@@ -47,6 +47,8 @@
 
 <!-- One feed's items. Shown at #/feed/<id> in the app, and always when showing one feed. -->
 <section id="feed-view" hidden>
+  <div id="feed-loading" role="progressbar" aria-label="Checking the feed's peers for new items"
+       title="Checking the feed's peers for new items" hidden></div>
   <p id="back-to-feeds" hidden><a href="#/">← All feeds</a></p>
   <header id="feed-header">
     <img id="feed-artwork" alt="" hidden>

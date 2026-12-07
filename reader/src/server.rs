@@ -98,6 +98,15 @@ pub enum AppNotReady {
 struct FeedQuery {
     /// In the app, the id of the followed feed to show. Ignored when showing one feed.
     feed_id: Option<String>,
+    /// In the app, whether to fetch the feed's newest state from its peers first, which can take
+    /// the aggregator's whole update timeout when no peer is serving it. `false` reads only what
+    /// the aggregator holds, at once. Defaults to `true`. Ignored when showing one feed.
+    #[serde(default = "update_from_peers_by_default")]
+    update_from_peers: bool,
+}
+
+fn update_from_peers_by_default() -> bool {
+    true
 }
 
 /// The reader's own routes, for `state`. Serve them with `axum::serve`; for the app, use
@@ -184,7 +193,8 @@ async fn reader_config(State(state): State<Arc<ReaderState>>) -> Json<ReaderConf
 }
 
 /// When showing one feed, that feed, fetched afresh on every request, so reloading the page shows
-/// new items. In the app, the followed feed `?feed_id=`, read from the aggregator's RSS for it.
+/// new items. In the app, the followed feed `?feed_id=`, read from the aggregator's RSS for it:
+/// updated from its peers first, or with `&update_from_peers=false` only what the aggregator holds.
 ///
 /// A feed that cannot be fetched or parsed is `502 Bad Gateway` with a [`FeedErrorBody`]; in the
 /// app, an error from the aggregator keeps its status. No feed id in the app is `400 Bad Request`.
@@ -206,7 +216,15 @@ async fn reader_feed(
             }
         },
         ReaderMode::FollowedFeeds { aggregator_routes } => match query.feed_id {
-            Some(feed_id) => read_followed_feed(aggregator_routes, &feed_id, &headers).await,
+            Some(feed_id) => {
+                read_followed_feed(
+                    aggregator_routes,
+                    &feed_id,
+                    query.update_from_peers,
+                    &headers,
+                )
+                .await
+            }
             None => feed_error(
                 StatusCode::BAD_REQUEST,
                 None,
@@ -221,6 +239,7 @@ async fn reader_feed(
 async fn read_followed_feed(
     aggregator_routes: &Router,
     feed_id: &str,
+    update_from_peers: bool,
     page_headers: &HeaderMap,
 ) -> Response {
     // A feed id is base64url, so it can't change the path it is put into.
@@ -235,7 +254,9 @@ async fn read_followed_feed(
             format!("{feed_id:?} is not a feed id"),
         );
     }
-    let mut request = Request::get(format!("/feeds/{feed_id}/rss.xml"));
+    let mut request = Request::get(format!(
+        "/feeds/{feed_id}/rss.xml?update_from_peers={update_from_peers}"
+    ));
     if let Some(host) = page_headers.get(header::HOST) {
         request = request.header(header::HOST, host);
     }

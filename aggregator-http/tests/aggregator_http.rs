@@ -291,3 +291,42 @@ async fn blobs_served_apart_are_linked_under_the_blob_origin() -> Result<()> {
     assert_eq!(episode.bytes().await?, patterned_bytes(ENCLOSURE_BYTES));
     Ok(())
 }
+
+/// Once a feed is held, `?update_from_peers=false` serves it without waiting for its peers, so a
+/// page can show it at once even when nobody is serving the feed any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_feed_is_served_at_once_without_updating_from_peers() -> Result<()> {
+    let bootstrap = bootstrap_node().await?;
+    let writer = writer_with_an_episode(bootstrap).await?;
+    let feed_id = writer.feed_id();
+    let storage = tempfile::tempdir()?;
+    let update_timeout = Duration::from_secs(30);
+    let aggregator = Arc::new(
+        Aggregator::open(
+            storage.path(),
+            Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap)).await?,
+            AggregatorOptions {
+                update_timeout,
+                ..AggregatorOptions::default()
+            },
+        )
+        .await?,
+    );
+    assert!(aggregator.follow(&feed_id)?);
+    let origin = serve(aggregator).await?;
+    let rss_url = format!("{origin}/feeds/{feed_id}/rss.xml");
+    let rss = reqwest::get(&rss_url).await?.text().await?;
+    assert!(rss.contains("Episode 1"), "{rss}");
+
+    drop(writer);
+    let started = std::time::Instant::now();
+    let held = reqwest::get(format!("{rss_url}?update_from_peers=false")).await?;
+    assert_eq!(held.status(), 200);
+    assert!(held.text().await?.contains("Episode 1"));
+    assert!(
+        started.elapsed() < update_timeout / 3,
+        "took {:?}, as if it waited for a peer",
+        started.elapsed()
+    );
+    Ok(())
+}

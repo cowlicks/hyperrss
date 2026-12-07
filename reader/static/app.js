@@ -2,6 +2,8 @@
 // - #/ : the list of followed feeds (the app), from the aggregator's JSON API (/api/...), with
 //   the app's RSS imports (/reader/imports) shown on the feeds they import into.
 // - #/feed/<feed id> : one feed's items, from /reader/feed, which reads the aggregator's RSS for it.
+//   What the aggregator holds is shown at once, then replaced by the feed as updated from its
+//   peers, with a loading bar at the top while that is in flight.
 // When the reader shows one feed (no aggregator), only the feed view exists.
 //
 // Feed text is only ever inserted as text (textContent), never as HTML; item HTML goes into a
@@ -9,9 +11,12 @@
 "use strict";
 
 // The one place the page gets a feed's items, as a FeedView. `feedId` is a followed feed's id in the
-// app, or null for the reader's one feed.
-async function loadFeed(feedId) {
-  const query = feedId == null ? "" : `?feed_id=${encodeURIComponent(feedId)}`;
+// app, or null for the reader's one feed. In the app, `updateFromPeers` false reads only what the
+// aggregator holds, without waiting for the feed's peers.
+async function loadFeed(feedId, updateFromPeers) {
+  const query = feedId == null
+    ? ""
+    : `?feed_id=${encodeURIComponent(feedId)}&update_from_peers=${updateFromPeers}`;
   const response = await fetch(`/reader/feed${query}`, { cache: "no-store" });
   const body = await response.json();
   if (!response.ok) {
@@ -174,23 +179,52 @@ function renderFeed(feed) {
 // The feed view. `feedId` of null means the reader's one feed.
 let shownFeedId = null;
 
+// Each call to showFeed gets a number, so a response arriving after the user moved on, or after
+// a newer showFeed of the same feed, is dropped.
+let latestShowFeedCall = 0;
+
+// In the app: what the aggregator holds at once, then the feed as updated from its peers, which
+// can take the aggregator's update timeout when no peer is serving it. The loading bar shows
+// while that update is in flight. The reader's one feed has no aggregator, so it is one fetch.
 async function showFeed(feedId) {
   shownFeedId = feedId;
+  const call = ++latestShowFeedCall;
+  const isCurrent = () => call === latestShowFeedCall;
   const errorBox = document.getElementById("feed-error");
+  const loadingBar = document.getElementById("feed-loading");
+  loadingBar.hidden = false;
+  let shownHeldFeed = false;
+  if (feedId != null) {
+    try {
+      const heldFeed = await loadFeed(feedId, false);
+      // A feed never fetched holds nothing: keep "Loading…" rather than show an empty feed.
+      if (isCurrent() && (heldFeed.title || heldFeed.items.length > 0)) {
+        renderFeed(heldFeed);
+        errorBox.hidden = true;
+        shownHeldFeed = true;
+      }
+    } catch {
+      // The update below reports the error if there is still one.
+    }
+  }
   try {
-    const feed = await loadFeed(feedId);
-    if (feedId !== shownFeedId) return; // The user moved on while it loaded.
+    const feed = await loadFeed(feedId, true);
+    if (!isCurrent()) return;
     renderFeed(feed);
     errorBox.hidden = true;
   } catch (error) {
-    if (feedId !== shownFeedId) return;
-    document.getElementById("feed-title").textContent = "Could not load the feed";
+    if (!isCurrent()) return;
+    if (!shownHeldFeed) document.getElementById("feed-title").textContent = "Could not load the feed";
     errorBox.textContent = String(error.message || error);
     errorBox.hidden = false;
+  } finally {
+    if (isCurrent()) loadingBar.hidden = true;
   }
 }
 
 function clearFeedView() {
+  latestShowFeedCall++; // Drops any feed still loading.
+  document.getElementById("feed-loading").hidden = true;
   document.title = "hyperrss reader";
   document.getElementById("feed-title").textContent = "Loading…";
   document.getElementById("feed-artwork").hidden = true;

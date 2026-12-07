@@ -329,6 +329,14 @@ impl Aggregator {
         Ok(peer)
     }
 
+    /// A reader for a followed feed, opened if this is its first use (see [`Aggregator::feed`]),
+    /// without fetching anything newer: what it reads is what the aggregator holds. Quick for a
+    /// feed fetched before; a feed never fetched waits up to [`AggregatorOptions::open_timeout`]
+    /// for a peer that has it.
+    pub async fn feed_without_updating(&self, feed_id: &str) -> Result<Arc<Peer>, AggregatorError> {
+        self.open_feed(feed_id, self.options.open_timeout).await
+    }
+
     /// The status of every followed feed, in the order they were followed, read from what the
     /// aggregator holds: no feed is updated. Opens each feed, which starts seeding the blocks it
     /// holds but downloads none of its own accord. Each feed is opened and read concurrently, for
