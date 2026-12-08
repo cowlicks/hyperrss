@@ -14,12 +14,18 @@
 //! The page is served on `--listen` (default: any free port on 127.0.0.1) and opened in the
 //! default browser, unless `--no-open`.
 
-use std::{error::Error, net::SocketAddr, path::PathBuf, process::Command, sync::Arc};
+use std::{error::Error, net::SocketAddr, path::PathBuf, pin::Pin, process::Command, sync::Arc};
 
 use hyperrss::{DhtConfig, Swarm};
-use hyperrss_aggregator::{Aggregator, AggregatorOptions, RssImports, RssImportsDriver};
+use hyperrss_aggregator::{Aggregator, AggregatorOptions, RssImports};
 use hyperrss_aggregator_http::ServeOptions;
-use hyperrss_reader::{ReaderMode, ReaderState, app_router, fetch_feed, http_client, router};
+use hyperrss_reader::{
+    NetworkState, NetworkStatus, ReaderMode, ReaderState, app_router, fetch_feed, http_client,
+    router,
+};
+
+/// What the app runs beside its server.
+type Background = Pin<Box<dyn Future<Output = ()>>>;
 
 const USAGE: &str = "usage: hyperrss-reader <feed-url> [--listen <addr>] [--no-open]\n   \
      or: hyperrss-reader --storage <dir> [--bootstrap <addr>] [--listen <addr>] [--no-open]";
@@ -133,7 +139,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let args = parse_args()?;
     let http_client = http_client()?;
 
-    let (app, imports_driver): (_, Option<RssImportsDriver>) = match args.showing {
+    // In the app, what runs beside the server: the imports, and reaching the network.
+    let (app, background): (_, Option<Background>) = match args.showing {
         Showing::OneFeed { feed_url } => {
             match fetch_feed(&http_client, &feed_url).await {
                 Ok(feed) => println!(
@@ -159,8 +166,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 None => DhtConfig::default(),
             };
             let swarm = Swarm::new(config).await?;
-            println!("bootstrapping the DHT...");
-            swarm.bootstrap().await?;
+            let bootstrapping = swarm.bootstrap();
+            // Storage first, so a directory in use fails at once, and what is held is served
+            // while the DHT bootstraps.
             let aggregator =
                 Aggregator::open(&storage_dir, swarm, AggregatorOptions::default()).await?;
             println!(
@@ -170,8 +178,27 @@ async fn run() -> Result<(), Box<dyn Error>> {
             );
             let aggregator = Arc::new(aggregator);
             let (imports, imports_driver) = RssImports::open(aggregator.clone())?;
-            let app = app_router(aggregator, imports, ServeOptions::default(), http_client);
-            (app, Some(imports_driver))
+            let network = NetworkStatus::default();
+            let app = app_router(
+                aggregator,
+                imports,
+                ServeOptions::default(),
+                http_client,
+                network.clone(),
+            );
+            let connect = async move {
+                println!("connecting to the peer-to-peer network...");
+                match network.follow_bootstrap(bootstrapping).await {
+                    NetworkState::Failed(error) => {
+                        eprintln!("could not connect to the peer-to-peer network: {error}");
+                    }
+                    _ => println!("connected to the peer-to-peer network"),
+                }
+            };
+            let background = async move {
+                futures_lite::future::zip(connect, imports_driver.run()).await;
+            };
+            (app, Some(Box::pin(background)))
         }
     };
 
@@ -184,15 +211,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let serve = axum::serve(listener, app).with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
     });
-    let run_imports = async {
-        match imports_driver {
-            Some(driver) => driver.run().await,
+    let run_background = async {
+        match background {
+            Some(background) => background.await,
             None => std::future::pending().await,
         }
     };
     tokio::select! {
         served = serve => served?,
-        () = run_imports => {}
+        () = run_background => {}
     }
     Ok(())
 }

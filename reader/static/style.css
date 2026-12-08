@@ -102,7 +102,7 @@ button:disabled { opacity: 0.6; cursor: progress; }
 .loading-item { align-items: center; color: var(--muted-text); }
 /* `.loading-item > .spinner`, not `.spinner`, to win over `.item > div`, which stretches an item's
    text column. */
-.loading-item > .spinner {
+.loading-item > .spinner, #network-status > .spinner {
   width: 1.5rem; height: 1.5rem; flex: none;
   border: 3px solid var(--border); border-top-color: var(--accent); border-radius: 50%;
   animation: spin 0.9s linear infinite;
@@ -143,3 +143,10 @@ button:disabled { opacity: 0.6; cursor: progress; }
 .import-download progress { flex: 1; max-width: 16rem; accent-color: var(--accent); }
 .import-actions { display: flex; gap: 1rem; margin-top: 0.2rem; }
 .link-button:disabled { color: var(--muted-text); }
+
+/* Connecting to the peer-to-peer network, at the top of the feed list. */
+#network-status { display: flex; align-items: center; gap: 0.75rem; margin: 0.75rem 0 0; color: var(--muted-text); }
+#network-status > .spinner { width: 1.1rem; height: 1.1rem; border-width: 2px; }
+#network-status.failed { color: var(--error-text); }
+#network-status.failed > .spinner { display: none; }
+#network-status[hidden] { display: none; }

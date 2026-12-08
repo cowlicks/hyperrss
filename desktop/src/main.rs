@@ -20,6 +20,7 @@ use std::{
     fs::File,
     net::SocketAddr,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -31,7 +32,7 @@ use hyperrss_desktop::{
     SCHEME, SchemeRequest, blob_server_router, blob_server_token, scheme_origin,
     serve_scheme_requests,
 };
-use hyperrss_reader::{AppNotReady, app_not_ready_router};
+use hyperrss_reader::{AppNotReady, NetworkState, NetworkStatus, app_not_ready_router};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 const USAGE: &str =
@@ -147,9 +148,10 @@ fn run_app(
         .build()
         .expect("a tokio runtime can be built");
     // The window's page loads at once and says the app is starting, until the app's routes
-    // replace it.
+    // replace it. Opening storage is quick; the page then says it is connecting to the network
+    // (`NetworkStatus`) while it shows what is held.
     let current_router = Mutex::new(app_not_ready_router(AppNotReady::Starting(
-        "Connecting to the peer-to-peer network…".to_string(),
+        "Opening your feeds…".to_string(),
     )));
     let set_router = |router| {
         *current_router
@@ -165,7 +167,11 @@ fn run_app(
                         tracing::error!(%error, "the blob server stopped");
                     }
                 };
-                futures::join!(serve_blobs, app.imports_driver.run());
+                futures::join!(
+                    serve_blobs,
+                    app.imports_driver.run(),
+                    app.connect_to_network
+                );
             }
             Err(error) => {
                 tracing::error!(%error, "could not start the app");
@@ -189,13 +195,15 @@ fn run_app(
     });
 }
 
-/// The opened app: the routes for the scheme, the blob server with its socket, and the driver
-/// of its RSS imports.
+/// The opened app: the routes for the scheme, the blob server with its socket, the driver of its
+/// RSS imports, and its swarm's DHT bootstrap, which records in the page's [`NetworkStatus`] how it
+/// went.
 struct App {
     router: axum::Router,
     blob_server: axum::Router,
     blob_listener: tokio::net::TcpListener,
     imports_driver: RssImportsDriver,
+    connect_to_network: Pin<Box<dyn Future<Output = NetworkState>>>,
 }
 
 async fn open_app(
@@ -208,8 +216,11 @@ async fn open_app(
         None => DhtConfig::default(),
     };
     let swarm = Swarm::new(config).await?;
-    tracing::info!("bootstrapping the DHT");
-    swarm.bootstrap().await?;
+    tracing::info!(
+        "bootstrapping the DHT, while the app opens its storage and shows what it holds"
+    );
+    let bootstrapping = swarm.bootstrap();
+    // Storage first, so a directory in use fails at once, before any wait on the network.
     let aggregator_dir = storage_dir.join("aggregator");
     let aggregator = Aggregator::open(&aggregator_dir, swarm, AggregatorOptions::default()).await?;
     for feed_id in follow {
@@ -237,11 +248,20 @@ async fn open_app(
     );
     let http_client = hyperrss_reader::http_client()?;
     let (imports, imports_driver) = RssImports::open(aggregator.clone())?;
-    let router = hyperrss_reader::app_router(aggregator, imports, serve_options, http_client);
+    let network = NetworkStatus::default();
+    let router = hyperrss_reader::app_router(
+        aggregator,
+        imports,
+        serve_options,
+        http_client,
+        network.clone(),
+    );
+    let connect_to_network = Box::pin(async move { network.follow_bootstrap(bootstrapping).await });
     Ok(App {
         router,
         blob_server,
         blob_listener,
         imports_driver,
+        connect_to_network,
     })
 }

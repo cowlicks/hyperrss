@@ -757,6 +757,30 @@ async function waitUntilReady() {
   return config;
 }
 
+// The app shows what it holds while it connects to the peer-to-peer network, saying so, and once
+// connected fetches every feed's newest items from their peers.
+async function refreshOnceConnected(network) {
+  const status = document.getElementById("network-status");
+  const text = document.getElementById("network-status-text");
+  const refreshButton = document.getElementById("refresh-all-button");
+  while (network?.state === "connecting") {
+    status.hidden = false;
+    text.textContent = "Connecting to the peer-to-peer network… Showing what is stored here meanwhile.";
+    refreshButton.disabled = true;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    network = (await readConfig()).network;
+  }
+  refreshButton.disabled = false;
+  if (network?.state === "failed") {
+    status.hidden = false;
+    status.classList.add("failed");
+    text.textContent = `Could not connect to the peer-to-peer network: ${network.message}. Showing what is stored here.`;
+    return;
+  }
+  status.hidden = true;
+  refreshAll();
+}
+
 async function start() {
   const config = await waitUntilReady();
   if (config == null) return;
@@ -768,7 +792,7 @@ async function start() {
   window.addEventListener("hashchange", route);
   route();
   // The list first shows what is stored, then every feed's newest items once fetched.
-  if (followsFeeds) refreshAll();
+  if (followsFeeds) refreshOnceConnected(config.network);
 }
 
 start();

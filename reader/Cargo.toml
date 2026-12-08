@@ -26,12 +26,13 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# To run the app's imports and its network connection side by side.
+futures-lite = "2"
 
 [dev-dependencies]
 # For the app-mode test, which follows a real writer over an isolated DHT using the aggregator's
 # shared test helpers.
 corestore = "0.1.0"
 hyperrss-import = { path = "../import" }
-futures-lite = "2"
 hyperdht = "0.2.0"
 tempfile = "3.10.0"

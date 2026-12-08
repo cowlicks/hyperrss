@@ -19,7 +19,7 @@
 //! in-process, as a request that never touches the network, so the app works the same whether its
 //! routes are served over HTTP or through a webview's custom scheme (`hyperrss-desktop`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::{
     Json, Router,
@@ -52,7 +52,64 @@ pub enum ReaderMode {
     FollowedFeeds {
         /// The aggregator's [`feed_routes`], which `/reader/feed` reads feeds from.
         aggregator_routes: Router,
+        /// Whether the app has reached the peer-to-peer network yet.
+        network: NetworkStatus,
     },
+}
+
+/// Whether the app has reached the peer-to-peer network: its swarm's DHT bootstrap. The app
+/// serves what it holds before then; the page says it is connecting, and fetches from peers once
+/// connected. Shared: the app updates it, `/reader/config` reports it.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkStatus(Arc<Mutex<NetworkState>>);
+
+/// See [`NetworkStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", content = "message", rename_all = "snake_case")]
+pub enum NetworkState {
+    /// Bootstrapping the DHT.
+    #[default]
+    Connecting,
+    /// Bootstrapped.
+    Connected,
+    /// The bootstrap failed, for this reason. What is held is still shown.
+    Failed(String),
+}
+
+impl NetworkStatus {
+    /// Record how reaching the network went.
+    pub fn set(&self, state: NetworkState) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    /// Await the swarm's DHT bootstrap (`Swarm::bootstrap`), then record how it went. Returns
+    /// that.
+    pub async fn follow_bootstrap<T, E: std::error::Error>(
+        &self,
+        bootstrapping: impl Future<Output = Result<T, E>>,
+    ) -> NetworkState {
+        let state = match bootstrapping.await {
+            Ok(_) => {
+                tracing::info!("connected to the peer-to-peer network");
+                NetworkState::Connected
+            }
+            Err(error) => {
+                let error = error_with_sources(&error);
+                tracing::warn!(%error, "could not connect to the peer-to-peer network");
+                NetworkState::Failed(error)
+            }
+        };
+        self.set(state.clone());
+        state
+    }
+
+    /// How reaching the network is going.
+    pub fn get(&self) -> NetworkState {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// What the reader's routes read.
@@ -81,6 +138,9 @@ struct ReaderConfig {
     /// why in their place, and while it is still starting, asks again until this is gone.
     #[serde(skip_serializing_if = "Option::is_none")]
     not_ready: Option<AppNotReady>,
+    /// In the app, whether it has reached the peer-to-peer network ([`NetworkStatus`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<NetworkState>,
 }
 
 /// Why the app cannot show its feeds yet. See [`app_not_ready_router`].
@@ -129,6 +189,7 @@ pub fn app_not_ready_router(not_ready: AppNotReady) -> Router {
     let config = ReaderConfig {
         follows_feeds: true,
         not_ready: Some(not_ready),
+        network: None,
     };
     let config = Arc::new(serde_json::to_value(config).expect("a ReaderConfig always serializes"));
     page_routes()
@@ -164,17 +225,20 @@ fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
 
 /// The app: the reader's routes in [`ReaderMode::FollowedFeeds`], merged with `aggregator`'s
 /// [`feed_routes`] and `imports`' [`import_routes`]. Serve them with `axum::serve`, and poll the
-/// imports' `RssImportsDriver` alongside.
+/// imports' `RssImportsDriver` alongside. Serve them as soon as the aggregator is open, before the
+/// swarm is bootstrapped, and set `network` once it is: the page shows what is held meanwhile.
 pub fn app_router(
     aggregator: Arc<Aggregator>,
     imports: RssImports,
     serve_options: ServeOptions,
     http_client: reqwest::Client,
+    network: NetworkStatus,
 ) -> Router {
     let aggregator_routes = feed_routes(aggregator, serve_options);
     let reader = router(ReaderState {
         mode: ReaderMode::FollowedFeeds {
             aggregator_routes: aggregator_routes.clone(),
+            network,
         },
         http_client,
     });
@@ -188,9 +252,14 @@ async fn static_file(content_type: &'static str, body: &'static str) -> Response
 }
 
 async fn reader_config(State(state): State<Arc<ReaderState>>) -> Json<ReaderConfig> {
+    let network = match &state.mode {
+        ReaderMode::OneFeed { .. } => None,
+        ReaderMode::FollowedFeeds { network, .. } => Some(network.get()),
+    };
     Json(ReaderConfig {
-        follows_feeds: matches!(state.mode, ReaderMode::FollowedFeeds { .. }),
+        follows_feeds: network.is_some(),
         not_ready: None,
+        network,
     })
 }
 
@@ -217,7 +286,9 @@ async fn reader_feed(
                 feed_error(status, Some(feed_url.clone()), error_with_sources(&error))
             }
         },
-        ReaderMode::FollowedFeeds { aggregator_routes } => match query.feed_id {
+        ReaderMode::FollowedFeeds {
+            aggregator_routes, ..
+        } => match query.feed_id {
             Some(feed_id) => {
                 read_followed_feed(
                     aggregator_routes,

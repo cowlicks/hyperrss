@@ -19,6 +19,8 @@
     <h1>Feeds</h1>
     <button id="refresh-all-button" type="button">Refresh</button>
   </header>
+  <!-- While the app connects to the peer-to-peer network, or if it could not. -->
+  <p id="network-status" role="status" hidden><span class="spinner"></span><span id="network-status-text"></span></p>
   <form id="follow-form">
     <label for="follow-feed-id">Follow a feed by its id</label>
     <div class="follow-row">

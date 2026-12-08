@@ -11,26 +11,30 @@ use hyperrss::{DhtConfig, Swarm};
 use hyperrss_aggregator::RssImports;
 use hyperrss_aggregator::{Aggregator, AggregatorOptions};
 use hyperrss_aggregator_http::ServeOptions;
-use hyperrss_reader::{app_router, http_client};
+use hyperrss_reader::{NetworkStatus, app_router, http_client};
 use serde_json::Value;
 
-/// Serve the app, kept in `storage_dir`, on a loopback port, and run its imports. Returns the
-/// page's origin.
+/// Serve the app, kept in `storage_dir`, on a loopback port, and run its imports, as the binaries
+/// do: storage opened and served first, the DHT bootstrapped alongside. Returns the page's origin.
 async fn serve_app(bootstrap: SocketAddr, storage_dir: &Path) -> Result<String> {
-    let aggregator = Arc::new(
-        Aggregator::open(
-            storage_dir,
-            Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap)).await?,
-            AggregatorOptions::default(),
-        )
-        .await?,
-    );
+    let swarm = Swarm::new(DhtConfig::default().add_bootstrap_node(bootstrap)).await?;
+    let bootstrapping = swarm.bootstrap();
+    let aggregator =
+        Arc::new(Aggregator::open(storage_dir, swarm, AggregatorOptions::default()).await?);
     let (imports, imports_driver) = RssImports::open(aggregator.clone())?;
-    let app = app_router(aggregator, imports, ServeOptions::default(), http_client()?);
+    let network = NetworkStatus::default();
+    let app = app_router(
+        aggregator,
+        imports,
+        ServeOptions::default(),
+        http_client()?,
+        network.clone(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     tokio::spawn(imports_driver.run());
+    tokio::spawn(async move { network.follow_bootstrap(bootstrapping).await });
     Ok(origin)
 }
 
@@ -66,8 +70,22 @@ async fn the_app_follows_refreshes_and_shows_a_feed() -> Result<()> {
     let origin = serve_app(bootstrap, storage.path()).await?;
     let http = test_client()?;
 
-    let (_, config) = get_json(&http, &format!("{origin}/reader/config")).await?;
-    assert_eq!(config, serde_json::json!({"follows_feeds": true}));
+    // Served before the DHT is bootstrapped, so connecting, then connected.
+    let config_url = format!("{origin}/reader/config");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let config = loop {
+        let (_, config) = get_json(&http, &config_url).await?;
+        assert_eq!(config["follows_feeds"], true, "{config}");
+        if config["network"]["state"] != "connecting" {
+            break config;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        config,
+        serde_json::json!({"follows_feeds": true, "network": {"state": "connected"}})
+    );
     let (status, _) = get_json(&http, &format!("{origin}/reader/feed")).await?;
     assert_eq!(status, 400, "the app has no default feed");
 
