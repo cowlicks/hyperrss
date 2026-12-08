@@ -344,6 +344,13 @@ function renderImportStatus(feedImport) {
           + (feedImport.older_imported > 0 ? `, ${feedImport.older_imported} older` : "")
           + `.${nextCheck}`,
       }));
+      if (feedImport.enclosures_left_out > 0) {
+        const files = feedImport.enclosures_left_out === 1 ? "1 file" : `${feedImport.enclosures_left_out} files`;
+        children.push(element("p", {
+          className: "meta problem",
+          textContent: `${files} could not be downloaded, so ${feedImport.enclosures_left_out === 1 ? "its entry was" : "their entries were"} imported without ${feedImport.enclosures_left_out === 1 ? "it" : "them"}.`,
+        }));
+      }
       break;
     case "failed":
       children.push(element("p", {

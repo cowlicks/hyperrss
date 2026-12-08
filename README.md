@@ -121,7 +121,9 @@ so others can follow it by its id. It checks the source for new entries every 10
 open, importing every new entry however many arrived while it was closed, and keeps importing
 across restarts until the feed is unfollowed. Each imported feed's row shows how its import is
 going: the entry and file being downloaded, or when it last checked, what it found and when it
-checks next, or why the last check failed. **Check now** checks at once. When the source has
+checks next, or why the last check failed. An episode whose file is gone (the server says 404 or
+410) or fails in 3 checks in a row is imported without it, and the row says so, rather than
+holding back every newer episode. **Check now** checks at once. When the source has
 entries older than those imported (left out by the starting number), the row says how many, and
 **Import N older** imports that many of them, the newest first, before the feed's oldest items. **Edit import** on the feed
 changes its source URL;

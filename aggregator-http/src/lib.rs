@@ -52,7 +52,8 @@
 //!
 //! An [`ImportStatus`] says how the import is going (`"state"`: `importing` with its `progress`
 //! once the source is fetched, `imported` with how many entries were `appended` and
-//! `older_imported`, or `failed` with the `error`), when it next checks (`next_check_at`), and
+//! `older_imported` and how many files were left out of them, `enclosures_left_out`, or `failed`
+//! with the `error`), when it next checks (`next_check_at`), and
 //! how many older entries the source has that are not imported (`older_entries_not_imported`).
 //!
 //! For all of them, `400` for a URL that is not http or https or a limit of 0, and `502` for a

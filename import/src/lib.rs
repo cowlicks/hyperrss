@@ -50,12 +50,25 @@
 //! what the feed holds (say, the import's URL changed to an unrelated feed) has every entry
 //! imported, as none of them is older than an imported one.
 //!
+//! Each pass after the first that completed asks for the source only if it changed since
+//! (`If-None-Match` and `If-Modified-Since`, from its `ETag` and `Last-Modified`), so a source
+//! that has not changed costs a `304 Not Modified` and nothing more. A pass that fails part way
+//! keeps none, so the next one fetches the source in full and carries on.
+//!
 //! The importer keeps no state of its own: each item records the source entry's id, and
 //! [`RssImporter::open`] rebuilds the set of imported ids from the feed. A URL is downloaded at most
 //! once per [`RssImporter::import_once`], so artwork every episode repeats is fetched once, but
-//! the feed's image is downloaded again on every pass.
+//! the feed's image is downloaded again on every pass that fetches the source, so new artwork at
+//! the same URL arrives with the source's next change.
 //!
 //! # Files
+//!
+//! A failed enclosure download stops the pass at its entry, so the next pass retries it, unless the
+//! failure looks permanent: an enclosure whose server answers `404 Not Found` or `410 Gone`, or
+//! that failed in [`ENCLOSURE_DOWNLOAD_ATTEMPTS`] passes in a row, is left out of its entry, which
+//! is imported without it, so one dead file cannot hold back every newer entry. The attempts are
+//! counted in memory, so they start over when the importer is reopened. An entry imported without
+//! an enclosure is not given it later.
 //!
 //! The feed's image (podcast artwork), each entry's own image (`<itunes:image>`) and the media
 //! embedded in an entry's `summary` and `content` (see [`html_media`] for which URLs count) are
@@ -285,6 +298,36 @@ pub struct ImportReport {
     /// How many entries older than the oldest imported one the source still has, after this pass:
     /// what [`RssImporter::import_older`] could import.
     pub older_entries_not_imported: usize,
+    /// How many enclosures this pass left out of the entries it imported, as their downloads
+    /// failed for good. See the [crate docs](crate).
+    pub enclosures_left_out: usize,
+    /// Whether the source answered `304 Not Modified`: unchanged since the last pass that
+    /// completed, so nothing was done.
+    pub source_unchanged: bool,
+}
+
+/// What a source's server said identifies the version it sent, for asking whether it changed
+/// since: its `ETag` and `Last-Modified` headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SourceVersion {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl SourceVersion {
+    fn of(response: &reqwest::Response) -> Self {
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value: &reqwest::header::HeaderValue| value.to_str().ok())
+                .map(ToString::to_string)
+        };
+        Self {
+            etag: header(reqwest::header::ETAG),
+            last_modified: header(reqwest::header::LAST_MODIFIED),
+        }
+    }
 }
 
 /// Where [`RssImporter::import_entries`] puts the items it makes.
@@ -312,6 +355,10 @@ pub struct ImportProgress {
     /// That enclosure's size, if the server sent one.
     pub file_bytes_expected: Option<u64>,
 }
+
+/// In how many passes in a row an enclosure download may fail before its entry is imported without
+/// it. See the [crate docs](crate).
+pub const ENCLOSURE_DOWNLOAD_ATTEMPTS: u32 = 3;
 
 /// How many more bytes of an enclosure arrive between progress reports.
 pub const PROGRESS_REPORT_BYTES: u64 = 256 * 1024;
@@ -474,6 +521,15 @@ pub struct RssImporter<'peer> {
     /// The key of each file downloaded in this [`RssImporter::import_once`], by the URL it was
     /// downloaded from. Emptied at the start of each pass, since a URL can serve new bytes later.
     blob_keys_by_url_this_pass: HashMap<String, BlobKey>,
+    /// How many passes in a row each enclosure that failed to download has failed in, by its URL.
+    /// Cleared for a URL once it downloads or is left out.
+    failed_enclosure_passes_by_url: HashMap<String, u32>,
+    /// How many enclosures the current pass left out.
+    enclosures_left_out_this_pass: usize,
+    /// The source's version as of the last [`RssImporter::import_once`] that completed, and how
+    /// many older entries it had then: what a `304 Not Modified` answer stands for. `None` until
+    /// a pass completes, and after one fails.
+    unchanged_source: Option<(SourceVersion, usize)>,
     /// How far the current [`RssImporter::import_once`] has got.
     progress: ImportProgress,
     report_progress: Option<ProgressReporter>,
@@ -521,9 +577,18 @@ impl<'peer> RssImporter<'peer> {
             http,
             imported_source_ids,
             blob_keys_by_url_this_pass: HashMap::new(),
+            failed_enclosure_passes_by_url: HashMap::new(),
+            enclosures_left_out_this_pass: 0,
+            unchanged_source: None,
             progress: ImportProgress::default(),
             report_progress: None,
         })
+    }
+
+    /// Forget what the last pass downloaded and left out.
+    fn start_pass(&mut self) {
+        self.blob_keys_by_url_this_pass.clear();
+        self.enclosures_left_out_this_pass = 0;
     }
 
     /// Call `report` with this importer's [`ImportProgress`] as each pass goes, replacing any
@@ -546,8 +611,23 @@ impl<'peer> RssImporter<'peer> {
     /// On an error the entries before it stay imported, oldest first. A failed enclosure
     /// download stops the pass at its entry, so the next call resumes from that entry.
     pub async fn import_once(&mut self) -> Result<ImportReport, ImportError> {
-        self.blob_keys_by_url_this_pass.clear();
-        let body = self.download(&self.source_url).await?;
+        self.start_pass();
+        // Taken, so a pass that fails from here on leaves none, and the next fetches in full.
+        let last_completed = self.unchanged_source.take();
+        let Some((body, version)) = self
+            .download_source_if_changed(last_completed.as_ref().map(|(version, _)| version))
+            .await?
+        else {
+            let (version, older_entries_not_imported) =
+                last_completed.expect("only a pass that sent a version is told it is unchanged");
+            debug!(source_url = %self.source_url, "the source is unchanged");
+            self.unchanged_source = Some((version, older_entries_not_imported));
+            return Ok(ImportReport {
+                source_unchanged: true,
+                older_entries_not_imported,
+                ..ImportReport::default()
+            });
+        };
         let source = parse_source_feed(&body, &self.source_url)?;
         let mut report = ImportReport {
             metadata_updated: self.update_metadata(&source, &body).await?,
@@ -565,7 +645,35 @@ impl<'peer> RssImporter<'peer> {
             .import_entries(new_entries, &source, Placement::Append)
             .await?;
         report.older_entries_not_imported = self.older_entries_newest_first(&source).len();
+        report.enclosures_left_out = self.enclosures_left_out_this_pass;
+        self.unchanged_source = Some((version, report.older_entries_not_imported));
         Ok(report)
+    }
+
+    /// The source feed's body and version, or `None` if it is unchanged since `since`: a
+    /// conditional `GET` when there is a version to ask about.
+    async fn download_source_if_changed(
+        &self,
+        since: Option<&SourceVersion>,
+    ) -> Result<Option<(Vec<u8>, SourceVersion)>, ImportError> {
+        let mut request = self.http.get(&self.source_url);
+        if let Some(since) = since {
+            if let Some(etag) = &since.etag {
+                request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(last_modified) = &since.last_modified {
+                request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
+            }
+        }
+        let download_error = |source| download_error(&self.source_url, source);
+        let response = request.send().await.map_err(download_error)?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED && since.is_some() {
+            return Ok(None);
+        }
+        let response = response.error_for_status().map_err(download_error)?;
+        let version = SourceVersion::of(&response);
+        let body = response.bytes().await.map_err(download_error)?.to_vec();
+        Ok(Some((body, version)))
     }
 
     /// Fetch the source feed once and import up to `max_entries` of the entries older than the
@@ -578,7 +686,9 @@ impl<'peer> RssImporter<'peer> {
     /// call carries on from the one that failed. [`hyperrss::FeedError::NoPositionBeforeOldest`]
     /// (in [`ImportError::Feed`]) for a feed written before feeds took prepends.
     pub async fn import_older(&mut self, max_entries: usize) -> Result<ImportReport, ImportError> {
-        self.blob_keys_by_url_this_pass.clear();
+        self.start_pass();
+        // What the source's version stood for changes here, so the next check fetches in full.
+        self.unchanged_source = None;
         let body = self.download(&self.source_url).await?;
         let source = parse_source_feed(&body, &self.source_url)?;
         let mut older_entries = self.older_entries_newest_first(&source);
@@ -595,6 +705,7 @@ impl<'peer> RssImporter<'peer> {
             .await?;
         Ok(ImportReport {
             older_entries_not_imported: older_entry_count - prepended.len(),
+            enclosures_left_out: self.enclosures_left_out_this_pass,
             prepended,
             ..ImportReport::default()
         })
@@ -728,10 +839,43 @@ impl<'peer> RssImporter<'peer> {
     ) -> Result<FeedItem, ImportError> {
         let mut stored_enclosures = Vec::new();
         for enclosure in enclosures(entry, source_feed_type) {
-            stored_enclosures.push(
-                self.store_enclosure(enclosure.url, enclosure.declared_content_type)
-                    .await?,
-            );
+            let url = enclosure.url.clone();
+            match self
+                .store_enclosure(enclosure.url, enclosure.declared_content_type)
+                .await
+            {
+                Ok(blob_key) => {
+                    self.failed_enclosure_passes_by_url.remove(&url);
+                    stored_enclosures.push(blob_key);
+                }
+                Err(ImportError::Download { url, source }) => {
+                    self.progress.file_bytes_downloaded = 0;
+                    self.progress.file_bytes_expected = None;
+                    let failed_passes = self
+                        .failed_enclosure_passes_by_url
+                        .entry(url.clone())
+                        .or_insert(0);
+                    *failed_passes += 1;
+                    let gone = source.status().is_some_and(|status| {
+                        matches!(
+                            status,
+                            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+                        )
+                    });
+                    if !gone && *failed_passes < ENCLOSURE_DOWNLOAD_ATTEMPTS {
+                        return Err(ImportError::Download { url, source });
+                    }
+                    warn!(
+                        %url,
+                        error = %source,
+                        failed_passes = *failed_passes,
+                        "leaving out an enclosure that cannot be downloaded"
+                    );
+                    self.failed_enclosure_passes_by_url.remove(&url);
+                    self.enclosures_left_out_this_pass += 1;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let image = match entry_image_url(entry) {
             Some(url) => self.store_file_if_downloadable(&url).await?,

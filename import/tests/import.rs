@@ -8,7 +8,7 @@ use std::{
 use axum::{
     Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
 };
@@ -16,9 +16,10 @@ use corestore::Corestore;
 use futures_lite::StreamExt;
 use hyperrss::{BlobKey, FeedItem, Kind, Metadata, Peer};
 use hyperrss_import::{
-    FILE_KIND, FILE_KIND_VERSION, FileMetadata, ImportError, ImportOptions, ImportProgress,
-    ImportReport, RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION,
-    RssFeedMetadata, RssImporter, RssItemData, RssItemMetadata,
+    ENCLOSURE_DOWNLOAD_ATTEMPTS, FILE_KIND, FILE_KIND_VERSION, FileMetadata, ImportError,
+    ImportOptions, ImportProgress, ImportReport, RSS_FEED_KIND, RSS_FEED_KIND_VERSION,
+    RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata, RssImporter, RssItemData,
+    RssItemMetadata,
 };
 use serde_json::json;
 
@@ -71,6 +72,10 @@ struct ServerState {
     feed_image: Option<&'static str>,
     /// File name of the channel's RSS `<image>`, served under `/files/`.
     feed_rss_image: Option<&'static str>,
+    /// Whether `/feed.xml` sends an `ETag` and answers a matching `If-None-Match` with a 304.
+    etags: bool,
+    /// How many times `/feed.xml` was sent in full, not as a 304.
+    full_feed_responses: usize,
 }
 
 /// A local HTTP server serving `/feed.xml` (RSS 2.0, newest entry first) and `/files/{name}`.
@@ -118,6 +123,14 @@ impl FixtureServer {
         state.file_requests.get(name).copied().unwrap_or(0)
     }
 
+    fn send_etags(&self) {
+        self.state.lock().unwrap().etags = true;
+    }
+
+    fn full_feed_responses(&self) -> usize {
+        self.state.lock().unwrap().full_feed_responses
+    }
+
     fn set_failing(&self, name: &str, failing: bool) {
         let mut state = self.state.lock().unwrap();
         if failing {
@@ -130,8 +143,11 @@ impl FixtureServer {
 
 type AppState = (Arc<Mutex<ServerState>>, String);
 
-async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoResponse {
-    let state = state.lock().unwrap();
+async fn serve_feed(
+    State((state, base_url)): State<AppState>,
+    request_headers: HeaderMap,
+) -> axum::response::Response {
+    let mut state = state.lock().unwrap();
     let mut entries = state.entries.clone();
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.day));
     let items: String = entries
@@ -197,7 +213,31 @@ async fn serve_feed(State((state, base_url)): State<AppState>) -> impl IntoRespo
         <title>Fixture podcast</title><link>{base_url}</link><description>For tests</description>
         {feed_image}{feed_rss_image}{items}</channel></rss>"#
     );
-    ([("content-type", "application/rss+xml")], xml)
+    if !state.etags {
+        state.full_feed_responses += 1;
+        return ([("content-type", "application/rss+xml")], xml).into_response();
+    }
+    let etag = format!("\"{:x}\"", {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        xml.hash(&mut hasher);
+        hasher.finish()
+    });
+    if request_headers
+        .get("if-none-match")
+        .is_some_and(|sent| sent.as_bytes() == etag.as_bytes())
+    {
+        return (StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response();
+    }
+    state.full_feed_responses += 1;
+    (
+        [
+            ("content-type", "application/rss+xml".to_string()),
+            ("etag", etag),
+        ],
+        xml,
+    )
+        .into_response()
 }
 
 async fn serve_file(
@@ -444,6 +484,128 @@ async fn a_failed_enclosure_download_stops_the_pass_and_is_retried() -> TestResu
 
     assert_eq!(report.appended.len(), 2);
     assert_eq!(imported_titles(&peer).await, ["one", "two", "three"]);
+    Ok(())
+}
+
+/// A file the server says is gone (404 or 410) will not come back, so its entry is imported
+/// without it at once, and the entries after it are not held back.
+#[tokio::test]
+async fn an_enclosure_that_is_gone_is_left_out_at_once() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("three.mp3", b"three");
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, Some("missing.mp3")),
+        entry("three", 3, Some("three.mp3")),
+    ]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.appended.len(), 3, "{report:?}");
+    assert_eq!(report.enclosures_left_out, 1);
+    let items = imported_items(&peer).await;
+    assert_eq!(items[1].0, "two");
+    assert!(items[1].1.enclosures.is_empty(), "{:?}", items[1].1);
+    assert_eq!(items[2].1.enclosures.len(), 1);
+    assert_eq!(importer.import_once().await?.enclosures_left_out, 0);
+    Ok(())
+}
+
+/// A file that keeps failing in other ways (here a 500) is retried, then left out after
+/// `ENCLOSURE_DOWNLOAD_ATTEMPTS` passes, so a dead host cannot hold back the import for ever.
+#[tokio::test]
+async fn an_enclosure_failing_in_every_pass_is_left_out_after_the_last_attempt() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("two.mp3", b"two");
+    server.set_failing("two.mp3", true);
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, Some("two.mp3")),
+        entry("three", 3, None),
+    ]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    for _ in 1..ENCLOSURE_DOWNLOAD_ATTEMPTS {
+        assert!(matches!(
+            importer.import_once().await,
+            Err(ImportError::Download { .. })
+        ));
+        assert_eq!(imported_titles(&peer).await, ["one"]);
+    }
+    let report = importer.import_once().await?;
+
+    assert_eq!(report.enclosures_left_out, 1);
+    assert_eq!(imported_titles(&peer).await, ["one", "two", "three"]);
+    assert_eq!(
+        server.file_requests("two.mp3"),
+        ENCLOSURE_DOWNLOAD_ATTEMPTS as usize
+    );
+    Ok(())
+}
+
+/// A source sending an `ETag` is asked whether it changed: unchanged, it answers 304 and nothing is
+/// done; changed, it is fetched and imported as usual.
+#[tokio::test]
+async fn an_unchanged_source_is_not_fetched_again() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.send_etags();
+    server.set_entries(&[entry("one", 1, None), entry("two", 2, None)]);
+    let peer = writer_peer().await;
+    let options = ImportOptions {
+        max_initial_items: Some(1),
+        ..ImportOptions::default()
+    };
+    let mut importer = RssImporter::open(&peer, server.feed_url(), options).await?;
+
+    let first = importer.import_once().await?;
+    assert!(!first.source_unchanged);
+    let unchanged = importer.import_once().await?;
+    assert!(unchanged.source_unchanged, "{unchanged:?}");
+    assert!(unchanged.appended.is_empty());
+    assert_eq!(
+        unchanged.older_entries_not_imported, 1,
+        "as of the last full fetch"
+    );
+    assert_eq!(server.full_feed_responses(), 1);
+
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, None),
+        entry("three", 3, None),
+    ]);
+    let changed = importer.import_once().await?;
+    assert!(!changed.source_unchanged);
+    assert_eq!(changed.appended.len(), 1);
+    assert_eq!(imported_titles(&peer).await, ["two", "three"]);
+    assert_eq!(server.full_feed_responses(), 2);
+    Ok(())
+}
+
+/// A pass that fails part way keeps no version, so the next one fetches the source in full and
+/// carries on, rather than being told it is unchanged.
+#[tokio::test]
+async fn a_failed_pass_fetches_the_source_in_full_next_time() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.send_etags();
+    server.add_file("two.mp3", b"two");
+    server.set_failing("two.mp3", true);
+    server.set_entries(&[entry("one", 1, None), entry("two", 2, Some("two.mp3"))]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    assert!(importer.import_once().await.is_err());
+    server.set_failing("two.mp3", false);
+    let report = importer.import_once().await?;
+
+    assert!(!report.source_unchanged);
+    assert_eq!(imported_titles(&peer).await, ["one", "two"]);
+    assert!(importer.import_once().await?.source_unchanged);
     Ok(())
 }
 

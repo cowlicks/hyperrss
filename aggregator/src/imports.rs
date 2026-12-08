@@ -120,6 +120,9 @@ pub enum ImportState {
         appended: usize,
         /// How many older entries it imported, as [`RssImports::import_older`] asked.
         older_imported: usize,
+        /// How many files it left out of those entries, as they could not be downloaded for good
+        /// (see `hyperrss-import`).
+        enclosures_left_out: usize,
         /// When it finished, as an RFC 3339 timestamp.
         finished_at: String,
     },
@@ -605,6 +608,7 @@ async fn run_import(shared: Arc<Shared>, feed_id: String) {
                     %feed_id,
                     appended = checked.appended,
                     older_imported = checked.older_imported,
+                    enclosures_left_out = checked.enclosures_left_out,
                     older_left = checked.older_entries_not_imported,
                     "imported"
                 );
@@ -612,6 +616,7 @@ async fn run_import(shared: Arc<Shared>, feed_id: String) {
                     status.state = ImportState::Imported {
                         appended: checked.appended,
                         older_imported: checked.older_imported,
+                        enclosures_left_out: checked.enclosures_left_out,
                         finished_at: chrono::Utc::now().to_rfc3339(),
                     };
                     status.older_entries_not_imported = Some(checked.older_entries_not_imported);
@@ -630,6 +635,7 @@ async fn run_import(shared: Arc<Shared>, feed_id: String) {
 struct Checked {
     appended: usize,
     older_imported: usize,
+    enclosures_left_out: usize,
     older_entries_not_imported: usize,
 }
 
@@ -681,6 +687,7 @@ async fn check_source<'peer>(
     let mut checked = Checked {
         appended: report.appended.len(),
         older_imported: 0,
+        enclosures_left_out: report.enclosures_left_out,
         older_entries_not_imported: report.older_entries_not_imported,
     };
     // Taken now, so a request made while these import waits for the next check.
@@ -693,6 +700,7 @@ async fn check_source<'peer>(
             .await
             .map_err(|error| error_with_sources(&error))?;
         checked.older_imported = report.prepended.len();
+        checked.enclosures_left_out += report.enclosures_left_out;
         checked.older_entries_not_imported = report.older_entries_not_imported;
     }
     Ok(checked)
