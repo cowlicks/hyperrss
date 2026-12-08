@@ -86,7 +86,6 @@ summary { cursor: pointer; color: var(--muted-text); font-size: 0.875rem; }
 }
 .feed-row-details { flex: 1; min-width: 0; }
 .feed-row-artwork { width: 4.5rem; height: 4.5rem; object-fit: cover; border-radius: 0.4rem; flex: none; }
-.feed-row-artwork.placeholder { background: var(--border); }
 .feed-state::before { content: "● "; }
 .feed-state.online::before { color: #3a9a4a; }
 .feed-state.offline::before { color: var(--muted-text); }

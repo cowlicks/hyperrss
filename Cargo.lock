@@ -2565,6 +2565,7 @@ dependencies = [
  "hyperrss",
  "hyperrss-aggregator",
  "hyperrss-aggregator-http",
+ "hyperrss-artwork",
  "hyperrss-import",
  "jiff 1.0.3",
  "reqwest 0.12.28",

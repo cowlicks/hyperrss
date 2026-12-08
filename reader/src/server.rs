@@ -31,6 +31,7 @@ use axum::{
 };
 use hyperrss_aggregator::{Aggregator, RssImports};
 use hyperrss_aggregator_http::{ServeOptions, feed_routes, import_routes};
+use hyperrss_artwork::{ArtworkOptions, artwork_svg};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
@@ -206,7 +207,7 @@ pub fn app_not_ready_router(not_ready: AppNotReady) -> Router {
         })
 }
 
-/// The page, its script and its styles.
+/// The page, its script and its styles, and [`generated_artwork`].
 fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route(
@@ -221,6 +222,38 @@ fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             "/style.css",
             get(|| static_file("text/css; charset=utf-8", STYLE_CSS)),
         )
+        .route("/reader/artwork.svg", get(generated_artwork))
+}
+
+/// What [`generated_artwork`] draws.
+#[derive(Debug, Deserialize)]
+struct ArtworkQuery {
+    /// Picks the colours: the feed's id, or its URL in one-feed mode.
+    seed: String,
+    /// The feed's title, whose initials are drawn. Empty, or left out, for no letters.
+    #[serde(default)]
+    title: String,
+}
+
+/// `GET /reader/artwork.svg?seed=…&title=…`: the page's artwork for a feed without its own, from
+/// [`hyperrss_artwork`]. The same query always draws the same SVG.
+async fn generated_artwork(Query(query): Query<ArtworkQuery>) -> Response {
+    // A coarse grid: the page shows these as thumbnails, where 16 by 16 squares turn to noise.
+    let options = ArtworkOptions {
+        columns: 5,
+        rows: 5,
+        ..ArtworkOptions::default()
+    };
+    let svg = artwork_svg(&query.title, query.seed.as_bytes(), &options);
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            // Deterministic, but kept for a day only, so a change to how it is drawn shows.
+            (header::CACHE_CONTROL, "max-age=86400"),
+        ],
+        svg,
+    )
+        .into_response()
 }
 
 /// The app: the reader's routes in [`ReaderMode::FollowedFeeds`], merged with `aggregator`'s

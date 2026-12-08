@@ -139,6 +139,11 @@ async fn the_page_and_its_script_and_styles_are_served() -> TestResult {
             "text/css; charset=utf-8",
             "prefers-color-scheme: dark",
         ),
+        (
+            "/reader/artwork.svg?seed=a%20feed&title=Stuff%20You%20Should%20Know",
+            "image/svg+xml",
+            ">K</text>",
+        ),
     ] {
         let response = http.get(format!("{reader}{path}")).send().await?;
         assert_eq!(response.status(), 200, "{path}");

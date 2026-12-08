@@ -17,6 +17,10 @@ A Cargo workspace. Each crate is a directory at the top level:
   shows that one feed, fetched over HTTP like any RSS client (works on any feed, including the
   aggregator's). Given `--storage` it is the app: it runs an aggregator in the same process and
   opens to the list of followed feeds.
+- `artwork/` (`hyperrss-artwork`): artwork for feeds without their own, as SVG: a colour grid
+  seeded by the feed's id, with the title's initials drawn in its inverse colours. No
+  dependencies. See it for a phrase with
+  `cargo run -p hyperrss-artwork --example artwork -- "Some Title" --show`.
 - `desktop/` (`hyperrss-desktop`): the app in a desktop window (Tauri). Not a default workspace
   member, since it needs the system webview's libraries (WebKitGTK on Linux): build it with
   `-p hyperrss-desktop` or `--workspace`.
@@ -91,7 +95,8 @@ cargo run -p hyperrss-reader -- http://127.0.0.1:8080/feeds/<feed-id>/rss.xml
 ```
 
 It serves a page on a free local port (`--listen` to choose) and opens it in the browser
-(`--no-open` to only print the URL). The page shows the feed's artwork, description and items with
+(`--no-open` to only print the URL). The page shows the feed's artwork (or one drawn by
+`hyperrss-artwork` if it has none, from `/reader/artwork.svg`), description and items with
 their dates, durations, episode images, players for audio and video, and their HTML; reloading it
 fetches the feed again. Item HTML is shown in a sandboxed frame where scripts cannot run.
 

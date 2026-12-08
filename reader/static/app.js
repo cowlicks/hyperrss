@@ -171,12 +171,18 @@ function renderItem(item, feedUrl) {
   return element("article", { className: "item" }, [image, element("div", {}, children)]);
 }
 
+// The artwork drawn for a feed without its own: a colour grid picked by `seed` (the feed's id, so
+// it looks the same wherever it is shown), with the initials of `title`.
+function generatedArtworkUrl(seed, title) {
+  return `/reader/artwork.svg?${new URLSearchParams({ seed, title: title || "" })}`;
+}
+
 function renderFeed(feed) {
   document.title = feed.title || "hyperrss reader";
   document.getElementById("feed-title").textContent = feed.title || "(untitled feed)";
   const artwork = document.getElementById("feed-artwork");
-  artwork.hidden = !feed.artwork_url;
-  if (feed.artwork_url) artwork.src = feed.artwork_url;
+  artwork.src = feed.artwork_url || generatedArtworkUrl(shownFeedId ?? feed.feed_url, feed.title);
+  artwork.hidden = false;
   const link = document.getElementById("feed-link");
   link.hidden = !feed.link;
   if (feed.link) {
@@ -396,9 +402,12 @@ function renderFeedRow(status, feedImport) {
   }
   const unfollowButton = element("button", { type: "button", textContent: "Unfollow", className: "unfollow" });
   unfollowButton.addEventListener("click", () => unfollow(status.feed_id, title, Boolean(feedImport)));
-  const artwork = status.image_url
-    ? element("img", { className: "feed-row-artwork", src: status.image_url, alt: "", loading: "lazy" })
-    : element("div", { className: "feed-row-artwork placeholder" });
+  const artwork = element("img", {
+    className: "feed-row-artwork",
+    src: status.image_url || generatedArtworkUrl(status.feed_id, summary?.title),
+    alt: "",
+    loading: "lazy",
+  });
   return element("li", { className: "feed-row" }, [
     artwork,
     element("div", { className: "feed-row-details" }, children),
@@ -549,9 +558,12 @@ function renderPreviewEntry(entry) {
 function renderImportPreview(preview) {
   const section = document.getElementById("import-preview");
   const entries = preview.entries;
-  const artwork = preview.artwork_url
-    ? element("img", { className: "feed-row-artwork", src: preview.artwork_url, alt: "" })
-    : element("div", { className: "feed-row-artwork placeholder" });
+  // Seeded by the source's URL: the feed it imports into has no id yet.
+  const artwork = element("img", {
+    className: "feed-row-artwork",
+    src: preview.artwork_url || generatedArtworkUrl(preview.source_url, preview.title),
+    alt: "",
+  });
   const header = element("header", { className: "preview-header" }, [
     artwork,
     element("div", {}, [
