@@ -1,0 +1,8 @@
+[package]
+name = "hyperrss-artwork"
+version = "0.1.0"
+edition = "2024"
+description = "Generated artwork for feeds without their own: a colour grid with the title's initials, as SVG"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

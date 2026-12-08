@@ -1,8 +1,8 @@
 [workspace]
-members = ["aggregator", "aggregator-http", "desktop", "hyperrss", "import", "reader"]
+members = ["aggregator", "aggregator-http", "artwork", "desktop", "hyperrss", "import", "reader"]
 # Everything but the desktop app, which needs the system's webview libraries (WebKitGTK on Linux)
 # and a long Tauri build: build it with `-p hyperrss-desktop` or `--workspace`.
-default-members = ["aggregator", "aggregator-http", "hyperrss", "import", "reader"]
+default-members = ["aggregator", "aggregator-http", "artwork", "hyperrss", "import", "reader"]
 # What edition 2024 packages get by default; a virtual workspace has to say it explicitly.
 resolver = "3"
 

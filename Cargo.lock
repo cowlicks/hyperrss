@@ -2507,6 +2507,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyperrss-artwork"
+version = "0.1.0"
+
+[[package]]
 name = "hyperrss-desktop"
 version = "0.1.0"
 dependencies = [
