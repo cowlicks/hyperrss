@@ -37,6 +37,9 @@ pub enum RssImportError {
     /// [`ImportSettings::max_initial_items`] is zero, which would never import anything.
     #[error("import at least one entry, or no limit to import every entry")]
     NoEntriesToImport,
+    /// [`RssImports::import_older`] was asked for no entries.
+    #[error("import at least one older entry")]
+    NoOlderEntriesToImport,
     /// The source could not be fetched, or is not a feed.
     #[error("{}", error_with_sources(error))]
     Source {
@@ -88,8 +91,8 @@ pub struct ImportSettings {
     /// The URL of the source feed.
     pub source_url: String,
     /// How many of the source's newest entries the first import takes: how much of its history
-    /// the feed gets. Older entries are skipped for good; later polls import every new entry (see
-    /// `hyperrss-import`). `None` imports every entry.
+    /// the feed gets. Older entries are left out until [`RssImports::import_older`] asks for them;
+    /// later polls import every new entry (see `hyperrss-import`). `None` imports every entry.
     pub max_initial_items: Option<usize>,
 }
 
@@ -113,8 +116,10 @@ pub enum ImportState {
     },
     /// The last check finished.
     Imported {
-        /// How many entries it appended.
+        /// How many new entries it appended.
         appended: usize,
+        /// How many older entries it imported, as [`RssImports::import_older`] asked.
+        older_imported: usize,
         /// When it finished, as an RFC 3339 timestamp.
         finished_at: String,
     },
@@ -140,6 +145,9 @@ pub struct ImportStatus {
     pub state: ImportState,
     /// When it next checks the source, as an RFC 3339 timestamp; `None` while it checks.
     pub next_check_at: Option<String>,
+    /// How many entries older than the oldest imported one the source had at the last check,
+    /// which [`RssImports::import_older`] can import; `None` until a check finishes.
+    pub older_entries_not_imported: Option<usize>,
 }
 
 /// What [`RssImports::start`] did.
@@ -164,6 +172,9 @@ pub struct ImportPreview {
 #[derive(Debug)]
 struct Import {
     status: ImportStatus,
+    /// How many older entries [`RssImports::import_older`] asked for, which the next check
+    /// imports after the new ones. 0 when none are asked for.
+    older_entries_requested: usize,
     /// Notified when its settings change or a check is asked for. A [`Notify`] keeps one wake
     /// for a run that is not waiting, so none is lost while a check is under way.
     wake: Arc<Notify>,
@@ -177,7 +188,9 @@ impl Import {
                 settings,
                 state: ImportState::Importing { progress: None },
                 next_check_at: None,
+                older_entries_not_imported: None,
             },
+            older_entries_requested: 0,
             wake: Arc::new(Notify::new()),
         }
     }
@@ -374,14 +387,44 @@ impl RssImports {
         self.shared.followed_settings_of(feed_id)?;
         let mut imports = lock(&self.shared.imports);
         let import = find_import(&mut imports, feed_id)?;
-        if !matches!(import.status.state, ImportState::Importing { .. }) {
-            info!(%feed_id, "checking an RSS import's source now, as asked");
-            import.wake.notify_one();
-            // Shown at once, so a client sees the check it asked for begin.
-            import.status.state = ImportState::Importing { progress: None };
-            import.status.next_check_at = None;
-        }
+        info!(%feed_id, "checking an RSS import's source now, as asked");
+        wake_for_check(import);
         Ok(import.status.clone())
+    }
+
+    /// Import up to `max_entries` of the source's entries older than the oldest one imported, the
+    /// newest of them first, at once: the check this starts imports them after any new entries.
+    /// Replaces a request not yet acted on. See `hyperrss-import`'s `RssImporter::import_older`.
+    ///
+    /// # Errors
+    /// [`RssImportError::NotImported`] if no followed feed has that id's import, and
+    /// [`RssImportError::NoOlderEntriesToImport`] for `max_entries` of 0.
+    pub fn import_older(
+        &self,
+        feed_id: &str,
+        max_entries: usize,
+    ) -> Result<ImportStatus, RssImportError> {
+        if max_entries == 0 {
+            return Err(RssImportError::NoOlderEntriesToImport);
+        }
+        self.shared.followed_settings_of(feed_id)?;
+        let mut imports = lock(&self.shared.imports);
+        let import = find_import(&mut imports, feed_id)?;
+        info!(%feed_id, max_entries, "importing older entries, as asked");
+        import.older_entries_requested = max_entries;
+        wake_for_check(import);
+        Ok(import.status.clone())
+    }
+}
+
+/// Wake `import`'s run to check its source now. A run checking already checks again when done,
+/// as the [`Notify`] keeps the wake.
+fn wake_for_check(import: &mut Import) {
+    import.wake.notify_one();
+    if !matches!(import.status.state, ImportState::Importing { .. }) {
+        // Shown at once, so a client sees the check it asked for begin.
+        import.status.state = ImportState::Importing { progress: None };
+        import.status.next_check_at = None;
     }
 }
 
@@ -557,15 +600,22 @@ async fn run_import(shared: Arc<Shared>, feed_id: String) {
     let mut importer: Option<(ImportSettings, RssImporter<'_>)> = None;
     loop {
         match check_source(&shared, &feed_id, &peer, &mut importer).await {
-            Ok(appended) => {
-                info!(%feed_id, appended, "imported");
-                shared.set_state(
-                    &feed_id,
-                    ImportState::Imported {
-                        appended,
-                        finished_at: chrono::Utc::now().to_rfc3339(),
-                    },
+            Ok(checked) => {
+                info!(
+                    %feed_id,
+                    appended = checked.appended,
+                    older_imported = checked.older_imported,
+                    older_left = checked.older_entries_not_imported,
+                    "imported"
                 );
+                shared.update_status(&feed_id, |status| {
+                    status.state = ImportState::Imported {
+                        appended: checked.appended,
+                        older_imported: checked.older_imported,
+                        finished_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    status.older_entries_not_imported = Some(checked.older_entries_not_imported);
+                });
             }
             Err(error) => fail(error),
         }
@@ -576,14 +626,22 @@ async fn run_import(shared: Arc<Shared>, feed_id: String) {
     }
 }
 
+/// What one [`check_source`] did.
+struct Checked {
+    appended: usize,
+    older_imported: usize,
+    older_entries_not_imported: usize,
+}
+
 /// One check of the source of the import writing `feed_id`, reopening `importer` first if the
-/// import's settings changed. Returns how many entries it appended, or why it failed.
+/// import's settings changed: its new entries, then any older ones [`RssImports::import_older`]
+/// asked for. Returns what it did, or why it failed.
 async fn check_source<'peer>(
     shared: &Arc<Shared>,
     feed_id: &str,
     peer: &'peer Peer,
     importer: &mut Option<(ImportSettings, RssImporter<'peer>)>,
-) -> Result<usize, String> {
+) -> Result<Checked, String> {
     let settings = shared
         .followed_settings_of(feed_id)
         .map_err(|error| error.to_string())?;
@@ -620,7 +678,24 @@ async fn check_source<'peer>(
         .import_once()
         .await
         .map_err(|error| error_with_sources(&error))?;
-    Ok(report.appended.len())
+    let mut checked = Checked {
+        appended: report.appended.len(),
+        older_imported: 0,
+        older_entries_not_imported: report.older_entries_not_imported,
+    };
+    // Taken now, so a request made while these import waits for the next check.
+    let older_entries_requested = find_import(&mut lock(&shared.imports), feed_id)
+        .map(|import| std::mem::take(&mut import.older_entries_requested))
+        .unwrap_or(0);
+    if older_entries_requested > 0 {
+        let report = importer
+            .import_older(older_entries_requested)
+            .await
+            .map_err(|error| error_with_sources(&error))?;
+        checked.older_imported = report.prepended.len();
+        checked.older_entries_not_imported = report.older_entries_not_imported;
+    }
+    Ok(checked)
 }
 
 /// The source feed at `source_url`, previewed: also the check that it is a feed.

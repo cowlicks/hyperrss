@@ -45,10 +45,15 @@
 //! - `POST /api/imports/{feed_id}/check`: check the import's source for new entries now
 //!   ([`RssImports::check_now`]); nothing if it is checking already. `200` with its
 //!   [`ImportStatus`], `404` if no followed feed has that id's import.
+//! - `POST /api/imports/{feed_id}/older`: import older entries, those before the oldest imported
+//!   one ([`RssImports::import_older`]), by a JSON body `{"max_entries": 10}`, the newest of them
+//!   first, in a check that starts now. `200` with its [`ImportStatus`], `400` for 0 entries,
+//!   `404` if no followed feed has that id's import.
 //!
 //! An [`ImportStatus`] says how the import is going (`"state"`: `importing` with its `progress`
-//! once the source is fetched, `imported`, or `failed` with the `error`) and when it next checks
-//! (`next_check_at`).
+//! once the source is fetched, `imported` with how many entries were `appended` and
+//! `older_imported`, or `failed` with the `error`), when it next checks (`next_check_at`), and
+//! how many older entries the source has that are not imported (`older_entries_not_imported`).
 //!
 //! For all of them, `400` for a URL that is not http or https or a limit of 0, and `502` for a
 //! source that cannot be fetched or is not a feed.
@@ -189,6 +194,7 @@ pub fn import_routes(imports: RssImports) -> Router {
         .route("/api/imports/preview", get(api_preview_import))
         .route("/api/imports/{feed_id}", put(api_update_import))
         .route("/api/imports/{feed_id}/check", post(api_check_import_now))
+        .route("/api/imports/{feed_id}/older", post(api_import_older))
         .with_state(imports)
 }
 
@@ -235,9 +241,9 @@ impl From<RssDocumentError> for HttpError {
 impl From<RssImportError> for HttpError {
     fn from(error: RssImportError) -> Self {
         let status = match &error {
-            RssImportError::NotAnHttpUrl { .. } | RssImportError::NoEntriesToImport => {
-                StatusCode::BAD_REQUEST
-            }
+            RssImportError::NotAnHttpUrl { .. }
+            | RssImportError::NoEntriesToImport
+            | RssImportError::NoOlderEntriesToImport => StatusCode::BAD_REQUEST,
             RssImportError::Source {
                 error: hyperrss_import::ImportError::HttpClient(_),
                 ..
@@ -443,6 +449,21 @@ async fn api_check_import_now(
     Path(feed_id): Path<String>,
 ) -> Result<Json<ImportStatus>, HttpError> {
     Ok(Json(imports.check_now(&feed_id)?))
+}
+
+/// The body of `POST /api/imports/{feed_id}/older`.
+#[derive(Debug, Deserialize)]
+struct ImportOlderRequest {
+    /// How many older entries to import at most.
+    max_entries: usize,
+}
+
+async fn api_import_older(
+    State(imports): State<RssImports>,
+    Path(feed_id): Path<String>,
+    Json(request): Json<ImportOlderRequest>,
+) -> Result<Json<ImportStatus>, HttpError> {
+    Ok(Json(imports.import_older(&feed_id, request.max_entries)?))
 }
 
 /// `DELETE /api/feeds/{feed_id}`: unfollow a feed. `204 No Content`, or `404 Not Found` if it was

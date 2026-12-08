@@ -17,8 +17,8 @@ use futures_lite::StreamExt;
 use hyperrss::{BlobKey, FeedItem, Kind, Metadata, Peer};
 use hyperrss_import::{
     FILE_KIND, FILE_KIND_VERSION, FileMetadata, ImportError, ImportOptions, ImportProgress,
-    RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
-    RssImporter, RssItemData, RssItemMetadata,
+    ImportReport, RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION,
+    RssFeedMetadata, RssImporter, RssItemData, RssItemMetadata,
 };
 use serde_json::json;
 
@@ -503,6 +503,65 @@ async fn max_initial_items_limits_only_the_first_import_and_never_backfills() ->
     let mut restarted = RssImporter::open(&peer, server.feed_url(), options).await?;
     let report = restarted.import_once().await?;
     assert_eq!(report.appended.len(), 3, "{report:?}");
+    Ok(())
+}
+
+/// The entries `max_initial_items` skipped can be imported later on request, newest of them first,
+/// each before the oldest item, so the feed still reads in the source's order.
+#[tokio::test]
+async fn older_entries_are_imported_on_request_before_the_oldest() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("two.mp3", b"two");
+    server.set_entries(&[
+        entry("one", 1, None),
+        entry("two", 2, Some("two.mp3")),
+        entry("three", 3, None),
+        entry("four", 4, None),
+        entry("five", 5, None),
+    ]);
+    let peer = writer_peer().await;
+    let options = ImportOptions {
+        max_initial_items: Some(2),
+        ..ImportOptions::default()
+    };
+    let mut importer = RssImporter::open(&peer, server.feed_url(), options).await?;
+
+    let report = importer.import_once().await?;
+    assert_eq!(imported_titles(&peer).await, ["four", "five"]);
+    assert_eq!(report.older_entries_not_imported, 3);
+
+    let report = importer.import_older(2).await?;
+    assert_eq!(report.prepended.len(), 2);
+    assert_eq!(report.older_entries_not_imported, 1);
+    assert_eq!(
+        imported_titles(&peer).await,
+        ["two", "three", "four", "five"]
+    );
+    let (_, two) = &imported_items(&peer).await[0];
+    assert_eq!(stored_file(&peer, &two.enclosures[0]).await.0, b"two");
+
+    let report = importer.import_older(10).await?;
+    assert_eq!(report.prepended.len(), 1);
+    assert_eq!(report.older_entries_not_imported, 0);
+    assert_eq!(
+        imported_titles(&peer).await,
+        ["one", "two", "three", "four", "five"]
+    );
+    assert_eq!(importer.import_older(10).await?, ImportReport::default());
+    assert_eq!(importer.import_once().await?.older_entries_not_imported, 0);
+    Ok(())
+}
+
+/// Nothing is older than nothing: before the first import there is no history to fill in.
+#[tokio::test]
+async fn import_older_imports_nothing_into_a_feed_with_nothing_imported() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.set_entries(&[entry("one", 1, None)]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+    assert_eq!(importer.import_older(10).await?, ImportReport::default());
+    assert!(imported_titles(&peer).await.is_empty());
     Ok(())
 }
 

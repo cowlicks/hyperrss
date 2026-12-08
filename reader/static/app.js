@@ -294,6 +294,10 @@ function feedState(status, isOwnFeed) {
 }
 
 // "N new entries", "1 new entry", "no new entries".
+function entriesText(count) {
+  return `${count} entr${count === 1 ? "y" : "ies"}`;
+}
+
 function newEntriesText(count) {
   return count === 0 ? "no new entries" : `${count} new entr${count === 1 ? "y" : "ies"}`;
 }
@@ -336,7 +340,9 @@ function renderImportStatus(feedImport) {
     case "imported":
       children.push(element("p", {
         className: "meta",
-        textContent: `Checked ${formatDate(feedImport.finished_at)}: ${newEntriesText(feedImport.appended)}.${nextCheck}`,
+        textContent: `Checked ${formatDate(feedImport.finished_at)}: ${newEntriesText(feedImport.appended)}`
+          + (feedImport.older_imported > 0 ? `, ${feedImport.older_imported} older` : "")
+          + `.${nextCheck}`,
       }));
       break;
     case "failed":
@@ -353,7 +359,44 @@ function renderImportStatus(feedImport) {
   const editButton = element("button", { type: "button", className: "link-button", textContent: "Edit import" });
   editButton.addEventListener("click", () => openImportEditor(feedImport));
   children.push(element("div", { className: "import-actions" }, [checkNowButton, editButton]));
+  if (feedImport.older_entries_not_imported > 0) {
+    children.push(renderImportOlderForm(feedImport));
+  }
   return element("div", { className: "import-status" }, children);
+}
+
+// "3 older entries in the source aren't imported. Import [3] older", for filling in a feed's
+// history: the newest of those first, in a check that starts at once.
+function renderImportOlderForm(feedImport) {
+  const olderCount = feedImport.older_entries_not_imported;
+  const countInput = element("input", {
+    type: "number", min: 1, max: olderCount, value: Math.min(10, olderCount), required: true,
+  });
+  countInput.setAttribute("aria-label", "How many older entries to import");
+  const importing = feedImport.state === "importing";
+  const submitButton = element("button", { type: "submit", className: "link-button", textContent: "older", disabled: importing });
+  const form = element("form", { className: "import-older" }, [
+    element("span", { className: "meta", textContent: `${entriesText(olderCount)} older than these ${olderCount === 1 ? "isn't" : "aren't"} imported.` }),
+    element("label", { className: "link-button" }, [element("span", { textContent: "Import" }), countInput]),
+    submitButton,
+  ]);
+  countInput.disabled = importing;
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    importOlder(feedImport.feed_id, Number(countInput.value), submitButton);
+  });
+  return form;
+}
+
+async function importOlder(feedId, maxEntries, button) {
+  button.disabled = true;
+  try {
+    await callApi("POST", `/api/imports/${encodeURIComponent(feedId)}/older`, { max_entries: maxEntries });
+    await showFeedList();
+  } catch (error) {
+    showListMessage(`Could not import older entries: ${error.message || error}`, true);
+    button.disabled = false;
+  }
 }
 
 async function checkImportNow(feedId, button) {

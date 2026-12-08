@@ -30,10 +30,18 @@
 //!
 //! Entries are put newest first: by published date when every entry has one, otherwise in the
 //! order the source lists them, which is newest first for almost every RSS and Atom feed. Entries
-//! are then taken until the first one already imported, so an entry older than the newest imported
-//! one is never imported, even if it was never seen. That is what keeps the entries
-//! [`ImportOptions::max_initial_items`] skipped on the first import from being backfilled later.
-//! The new entries are appended oldest first, so the feed reads in the source's order.
+//! are then taken until the first one already imported, so a pass never imports an entry older than
+//! the newest imported one, even if it was never seen. That is what keeps the entries
+//! [`ImportOptions::max_initial_items`] skipped on the first import from coming back on every
+//! pass. The new entries are appended oldest first, so the feed reads in the source's order.
+//!
+//! # Older entries
+//!
+//! [`RssImporter::import_older`] fills in history on request: the entries older than the oldest
+//! one imported, newest of them first, each put before the feed's oldest item with
+//! [`Feed::prepend`](hyperrss::Feed::prepend), so the feed still reads in the source's order. Each
+//! [`ImportReport`] says how many older entries the source still has. An entry the source lists
+//! between two imported ones is neither new nor older, and is not imported.
 //!
 //! The limit applies only while the feed holds no imported entry. After that, every new entry is
 //! imported however many arrived since the last pass (an importer that was not running for a
@@ -265,13 +273,27 @@ pub struct RssItemData {
     pub duration_seconds: Option<u64>,
 }
 
-/// What one [`RssImporter::import_once`] did.
+/// What one [`RssImporter::import_once`] or [`RssImporter::import_older`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
-    /// The items appended, oldest first.
+    /// The items appended by [`RssImporter::import_once`], oldest first.
     pub appended: Vec<ItemKey>,
+    /// The items prepended by [`RssImporter::import_older`], newest first.
+    pub prepended: Vec<ItemKey>,
     /// Whether the feed's metadata changed.
     pub metadata_updated: bool,
+    /// How many entries older than the oldest imported one the source still has, after this pass:
+    /// what [`RssImporter::import_older`] could import.
+    pub older_entries_not_imported: usize,
+}
+
+/// Where [`RssImporter::import_entries`] puts the items it makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// After the newest item: [`RssImporter::import_once`].
+    Append,
+    /// Before the oldest item: [`RssImporter::import_older`].
+    Prepend,
 }
 
 /// How far an [`RssImporter::import_once`] has got, as reported to
@@ -539,26 +561,77 @@ impl<'peer> RssImporter<'peer> {
             new = new_entries.len(),
             "fetched source feed"
         );
+        report.appended = self
+            .import_entries(new_entries, &source, Placement::Append)
+            .await?;
+        report.older_entries_not_imported = self.older_entries_newest_first(&source).len();
+        Ok(report)
+    }
+
+    /// Fetch the source feed once and import up to `max_entries` of the entries older than the
+    /// oldest one imported, the newest of them first, each before the feed's oldest item. See the
+    /// [crate docs](crate). Imports nothing into a feed with no imported entry: that is
+    /// [`RssImporter::import_once`]'s first import.
+    ///
+    /// # Errors
+    /// As [`RssImporter::import_once`]: the entries before the error stay imported, so the next
+    /// call carries on from the one that failed. [`hyperrss::FeedError::NoPositionBeforeOldest`]
+    /// (in [`ImportError::Feed`]) for a feed written before feeds took prepends.
+    pub async fn import_older(&mut self, max_entries: usize) -> Result<ImportReport, ImportError> {
+        self.blob_keys_by_url_this_pass.clear();
+        let body = self.download(&self.source_url).await?;
+        let source = parse_source_feed(&body, &self.source_url)?;
+        let mut older_entries = self.older_entries_newest_first(&source);
+        let older_entry_count = older_entries.len();
+        older_entries.truncate(max_entries);
+        info!(
+            source_url = %self.source_url,
+            older = older_entry_count,
+            importing = older_entries.len(),
+            "importing older entries"
+        );
+        let prepended = self
+            .import_entries(older_entries, &source, Placement::Prepend)
+            .await?;
+        Ok(ImportReport {
+            older_entries_not_imported: older_entry_count - prepended.len(),
+            prepended,
+            ..ImportReport::default()
+        })
+    }
+
+    /// Make an item of each of `entries`, in turn, and put it in the feed by `placement`,
+    /// reporting progress as it goes. Returns the items' keys, in the order put.
+    async fn import_entries(
+        &mut self,
+        entries: Vec<(String, &Entry)>,
+        source: &SourceFeed,
+        placement: Placement,
+    ) -> Result<Vec<ItemKey>, ImportError> {
         self.progress = ImportProgress {
-            entries_to_import: new_entries.len(),
+            entries_to_import: entries.len(),
             ..ImportProgress::default()
         };
         self.report_progress();
-        for (source_id, entry) in new_entries {
+        let mut keys = Vec::with_capacity(entries.len());
+        for (source_id, entry) in entries {
             self.progress.current_entry_title =
                 entry.title.as_ref().map(|text| text.content.clone());
             self.report_progress();
             let item = self
                 .item_from_entry(source_id.clone(), entry, &source.feed_type)
                 .await?;
-            self.peer.feed().append(&item).await?;
+            match placement {
+                Placement::Append => self.peer.feed().append(&item).await?,
+                Placement::Prepend => self.peer.feed().prepend(&item).await?,
+            }
             self.imported_source_ids.insert(source_id);
-            report.appended.push(item.key());
+            keys.push(item.key());
             self.progress.entries_imported += 1;
             self.progress.current_entry_title = None;
             self.report_progress();
         }
-        Ok(report)
+        Ok(keys)
     }
 
     async fn download(&self, url: &str) -> Result<Vec<u8>, ImportError> {
@@ -625,6 +698,26 @@ impl<'peer> RssImporter<'peer> {
         }
         new_entries.reverse();
         new_entries
+    }
+
+    /// The entries older than the oldest one imported, with their source ids, newest first: those
+    /// after the last imported one in [`entries_newest_first`] order. None while nothing is
+    /// imported.
+    fn older_entries_newest_first<'source>(
+        &self,
+        source: &'source SourceFeed,
+    ) -> Vec<(String, &'source Entry)> {
+        let identified: Vec<(String, &Entry)> = entries_newest_first(source)
+            .into_iter()
+            .filter_map(|entry| Some((source_id(entry)?, entry)))
+            .collect();
+        let Some(oldest_imported) = identified
+            .iter()
+            .rposition(|(source_id, _)| self.imported_source_ids.contains(source_id))
+        else {
+            return Vec::new();
+        };
+        identified.into_iter().skip(oldest_imported + 1).collect()
     }
 
     async fn item_from_entry(

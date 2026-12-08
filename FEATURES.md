@@ -8,8 +8,9 @@ designed to get there. Raw ideas live in [`ideas.md`](ideas.md); what is broken 
 
 - **Importing**: an RSS or Atom feed is mirrored into a hyperrss feed with its enclosures,
   artwork and the media in its item HTML (`hyperrss-import`). Source URLs are never stored in the
-  feed. Entries older than the newest imported one are skipped for good, by design (see the
-  crate docs, "Which entries are new").
+  feed. Polls take only entries newer than the newest imported one (see the crate docs, "Which
+  entries are new"); older ones, such as those a first import's limit left out, are imported on
+  request, before the oldest item, so the feed keeps the source's order.
 - **Following**: an aggregator follows many feeds over one store and one swarm and serves each as
   RSS 2.0 with Range support, so podcast apps and VLC play from it (`hyperrss-aggregator`,
   `hyperrss-aggregator-http`).
@@ -54,15 +55,15 @@ Users who do create feeds come second, and for them the first thing is a good im
 
 - Tags for categorizing and searching items.
 - Math (LaTeX via KaTeX) should render. Arbitrary JavaScript in items is the open question.
-- When importing, show how many entries the feed has, to decide how many to take; after an
-  import, allow importing older entries that were skipped.
+- When importing, show how many entries the feed has, to decide how many to take (done: the
+  preview); after an import, allow importing older entries that were skipped (done:
+  `RssImporter::import_older`, and **Import N older** on the imported feed's row).
 
 ## Design questions these raise
 
-- **Older entries** (from the import idea): the importer skips them for good, on purpose, so the
-  feed reads in the source's order. Backfilling means deciding where older items go: the feed is
-  append-only, so they would be appended after newer ones, and readers would have to order by
-  date. Related TODO: the entry limit applies to every poll, not only the first.
+- **Older entries** (from the import idea): settled. Feeds start their positions in the middle of
+  the range and space them 2^32 apart, so older entries go before the oldest item with
+  `Feed::prepend` and readers keep reading in position order.
 - **Local reader state** (read/unread, play position, downloads, folders): the app has no
   per-user state beyond the followed-feeds list. Where it lives (a local file, a local
   Hypercore or Hyperbee) and whether it should ever sync between a user's devices.

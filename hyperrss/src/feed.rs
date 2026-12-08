@@ -7,9 +7,10 @@
 //!   insertion time. Iterating it is iterating the feed.
 //! - `metadata` holds the feed's own [`Metadata`].
 //!
-//! A position is opaque bytes, compared as bytes. Appending uses a big-endian counter, which sorts
-//! numerically. Bytes added to the end of a position sort after it and before the next one, which
-//! is what will let an item go between two others.
+//! A position is a `u64`, stored as 8 big-endian bytes so byte order is numeric order. The first
+//! item goes in the middle of the range, at [`FIRST_POSITION`], and each [`Feed::append`] goes
+//! [`POSITION_GAP`] after the newest, each [`Feed::prepend`] that far before the oldest. The gaps
+//! leave room to put an item between two others later, without moving either.
 
 use std::sync::Arc;
 
@@ -46,9 +47,17 @@ pub enum FeedError {
     /// An item or the feed's metadata could not be encoded or decoded.
     #[error("error encoding or decoding feed data: {0}")]
     Encoding(#[from] serde_json::Error),
-    /// An `order` namespace key was too short to be a position.
-    #[error("order key {0:?} is not a valid position")]
+    /// An `order` namespace key was not 8 bytes, so not a position.
+    #[error("order key {0:?} is not a valid position: positions are 8 bytes")]
     InvalidOrderKey(Vec<u8>),
+    /// [`Feed::prepend`] found no position left before the oldest item. Feeds written before
+    /// positions started in the middle of the range (2^63) have their oldest item at 0, so they
+    /// take no prepends.
+    #[error("no position is left before the feed's oldest item, at {0}")]
+    NoPositionBeforeOldest(u64),
+    /// [`Feed::append`] found no position left after the newest item.
+    #[error("no position is left after the feed's newest item, at {0}")]
+    NoPositionAfterNewest(u64),
     /// An `order` namespace entry had no associated item key.
     #[error("order entry at position {0:?} has no associated item key")]
     MissingOrderValue(Vec<u8>),
@@ -70,18 +79,23 @@ pub enum FeedError {
     ItemNotFound(ItemKey),
 }
 
-/// The position of the `index`th appended item.
-fn position_from_index(index: u64) -> [u8; 8] {
-    index.to_be_bytes()
+/// Where a feed's first item goes: the middle of the range, leaving as much room before it, for
+/// [`Feed::prepend`], as after it, for [`Feed::append`].
+const FIRST_POSITION: u64 = 1 << 63;
+/// How far apart [`Feed::append`] and [`Feed::prepend`] put items: room for about 32 items
+/// between two neighbours, each halving the gap, and for 2^31 appends and as many prepends.
+const POSITION_GAP: u64 = 1 << 32;
+
+/// `position` as an `order` namespace key.
+fn position_bytes(position: u64) -> [u8; 8] {
+    position.to_be_bytes()
 }
 
-/// The append counter a position was built from.
-fn index_from_position(position: &[u8]) -> Result<u64, FeedError> {
-    position
-        .first_chunk()
-        .copied()
+/// The position an `order` namespace key holds.
+fn position_from_bytes(bytes: &[u8]) -> Result<u64, FeedError> {
+    <[u8; 8]>::try_from(bytes)
         .map(u64::from_be_bytes)
-        .ok_or_else(|| FeedError::InvalidOrderKey(position.to_vec()))
+        .map_err(|_| FeedError::InvalidOrderKey(bytes.to_vec()))
 }
 
 /// The item stored under `key` in the `key` namespace, if there is one.
@@ -141,35 +155,69 @@ impl Feed {
         Ok(self.key_sub().get(key.as_bytes()).await?.is_some())
     }
 
-    /// The position after the newest item.
-    async fn next_position(&self) -> Result<[u8; 8], FeedError> {
-        let conf = TraverseConfigBuilder::default().reversed(true).build()?;
+    /// The position of the newest item, or of the oldest when `newest` is false. `None` for an
+    /// empty feed.
+    async fn end_position(&self, newest: bool) -> Result<Option<u64>, FeedError> {
+        let conf = TraverseConfigBuilder::default().reversed(newest).build()?;
         let mut stream = Box::pin(self.order_sub().traverse(&conf).await?);
-        Ok(position_from_index(match stream.next().await {
-            None => 0,
-            Some(kv) => index_from_position(&kv?.key)? + 1,
-        }))
+        match stream.next().await {
+            None => Ok(None),
+            Some(entry) => Ok(Some(position_from_bytes(&entry?.key)?)),
+        }
     }
 
-    /// Add `item` to the end of the feed.
+    /// Add `item` to the end of the feed, as its newest item.
     ///
     /// # Errors
     /// [`FeedError::DuplicateKey`] if the feed already holds an item with this key, in which case
     /// nothing is written. The check and the writes are separate steps, so two appends of the same
     /// item racing each other on one writer can both get through.
     pub async fn append(&self, item: &FeedItem) -> Result<(), FeedError> {
-        let key = item.key();
-        if self.has_key(key).await? {
-            return Err(FeedError::DuplicateKey(key));
+        self.check_new(item).await?;
+        let position = match self.end_position(true).await? {
+            None => FIRST_POSITION,
+            Some(newest) => newest
+                .checked_add(POSITION_GAP)
+                .ok_or(FeedError::NoPositionAfterNewest(newest))?,
+        };
+        self.put_at(position, item).await
+    }
+
+    /// Add `item` to the start of the feed, as its oldest item: for entries older than any the
+    /// feed holds, such as an importer filling in a source's history.
+    ///
+    /// # Errors
+    /// As [`Feed::append`], and [`FeedError::NoPositionBeforeOldest`] if there is no room before
+    /// the oldest item.
+    pub async fn prepend(&self, item: &FeedItem) -> Result<(), FeedError> {
+        self.check_new(item).await?;
+        let position = match self.end_position(false).await? {
+            None => FIRST_POSITION,
+            Some(oldest) => oldest
+                .checked_sub(POSITION_GAP)
+                .ok_or(FeedError::NoPositionBeforeOldest(oldest))?,
+        };
+        self.put_at(position, item).await
+    }
+
+    /// [`FeedError::DuplicateKey`] if the feed already holds an item with `item`'s key.
+    async fn check_new(&self, item: &FeedItem) -> Result<(), FeedError> {
+        if self.has_key(item.key()).await? {
+            return Err(FeedError::DuplicateKey(item.key()));
         }
-        let position = self.next_position().await?;
+        Ok(())
+    }
+
+    /// Store `item` and list it at `position`.
+    async fn put_at(&self, position: u64, item: &FeedItem) -> Result<(), FeedError> {
+        let key = item.key();
         // The item goes first: a crash between these leaves an item the feed doesn't list, where
         // the other order would leave a listed item that fails every read.
         self.key_sub()
             .put(key.as_bytes(), Some(&serde_json::to_vec(item)?))
             .await?;
         self.order_sub()
-            .put(&position, Some(key.as_bytes()))
+            .put(&position_bytes(position), Some(key.as_bytes()))
             .await?;
         Ok(())
     }
@@ -225,6 +273,7 @@ impl Feed {
             let key_sub = key_sub.clone();
             async move {
                 let order_entry = order_entry?;
+                position_from_bytes(&order_entry.key)?;
                 let key_bytes = order_entry
                     .value
                     .ok_or(FeedError::MissingOrderValue(order_entry.key))?;
@@ -288,8 +337,8 @@ pub(crate) mod test {
         Ok(items)
     }
 
-    /// Point the append counter at `index`, as if that many items had been appended.
-    async fn skip_to_index(feed: &Feed, index: u64) -> Result<(), FeedError> {
+    /// Put a placeholder item at `position`, so the next append goes after it.
+    async fn skip_to_position(feed: &Feed, position: u64) -> Result<(), FeedError> {
         let placeholder = item_titled("placeholder");
         feed.key_sub()
             .put(
@@ -299,7 +348,7 @@ pub(crate) mod test {
             .await?;
         feed.order_sub()
             .put(
-                &position_from_index(index),
+                &position_bytes(position),
                 Some(placeholder.key().as_bytes()),
             )
             .await?;
@@ -333,7 +382,7 @@ pub(crate) mod test {
     #[tokio::test]
     async fn order_survives_a_million_items() -> Result<(), FeedError> {
         let feed = new_feed().await;
-        skip_to_index(&feed, 999_998).await?;
+        skip_to_position(&feed, FIRST_POSITION + 999_998 * POSITION_GAP).await?;
         let (before, after) = (item_titled("999,999"), item_titled("1,000,000"));
 
         feed.append(&before).await?;
@@ -348,7 +397,9 @@ pub(crate) mod test {
     #[tokio::test]
     async fn order_survives_a_carry_between_position_bytes() -> Result<(), FeedError> {
         let feed = new_feed().await;
-        skip_to_index(&feed, 254).await?;
+        // The gap is 2^32, so the carry is into the byte above it: 0x80000000_ffffffff steps
+        // across 0x80000001_ffffffff.
+        skip_to_position(&feed, FIRST_POSITION + 0xff * POSITION_GAP + 0xffff_ffff).await?;
         let (at_255, at_256, at_257) = (item_titled("255"), item_titled("256"), item_titled("257"));
 
         for item in [&at_255, &at_256, &at_257] {
@@ -362,24 +413,112 @@ pub(crate) mod test {
         Ok(())
     }
 
-    /// Positions are compared as bytes, so bytes added to one must land before the next.
+    /// Positions are compared as bytes, so their bytes must sort as the numbers do.
     #[test]
-    fn a_longer_position_sorts_between_its_neighbours() -> Result<(), FeedError> {
-        let position = position_from_index(7);
-        let extended = [&position[..], &[0x80]].concat();
-
-        assert!(position.as_slice() < extended.as_slice());
-        assert!(extended.as_slice() < position_from_index(8).as_slice());
-        assert_eq!(index_from_position(&extended)?, 7);
+    fn positions_sort_as_bytes_as_they_do_as_numbers() -> Result<(), FeedError> {
+        let positions = [
+            0,
+            POSITION_GAP - 1,
+            FIRST_POSITION - 1,
+            FIRST_POSITION,
+            u64::MAX,
+        ];
+        for pair in positions.windows(2) {
+            assert!(position_bytes(pair[0]) < position_bytes(pair[1]));
+        }
+        assert_eq!(
+            position_from_bytes(&position_bytes(FIRST_POSITION))?,
+            FIRST_POSITION
+        );
         Ok(())
     }
 
     #[test]
-    fn a_short_position_is_rejected() {
+    fn a_position_of_another_length_is_rejected() {
+        for bytes in [&b"short"[..], &[0; 9]] {
+            assert!(matches!(
+                position_from_bytes(bytes),
+                Err(FeedError::InvalidOrderKey(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_item_goes_in_the_middle_and_items_are_a_gap_apart() -> Result<(), FeedError>
+    {
+        let feed = new_feed().await;
+        feed.append(&item_titled("first")).await?;
+        feed.append(&item_titled("second")).await?;
+        feed.prepend(&item_titled("older")).await?;
+        assert_eq!(
+            feed.end_position(false).await?,
+            Some(FIRST_POSITION - POSITION_GAP)
+        );
+        assert_eq!(
+            feed.end_position(true).await?,
+            Some(FIRST_POSITION + POSITION_GAP)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepended_items_come_before_the_oldest() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let (older, oldest, first, second) = (
+            item_titled("older"),
+            item_titled("oldest"),
+            item_titled("first"),
+            item_titled("second"),
+        );
+        // Into an empty feed, a prepend is the first item, as an append would be.
+        feed.prepend(&first).await?;
+        feed.append(&second).await?;
+        feed.prepend(&older).await?;
+        feed.prepend(&oldest).await?;
+
+        assert_eq!(
+            items_oldest_first(&feed).await?,
+            [oldest, older, first, second.clone()]
+        );
         assert!(matches!(
-            index_from_position(b"short"),
+            feed.prepend(&second).await,
+            Err(FeedError::DuplicateKey(key)) if key == second.key()
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn there_is_no_room_before_position_zero_or_after_the_last() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        skip_to_position(&feed, 0).await?;
+        assert!(matches!(
+            feed.prepend(&item_titled("older")).await,
+            Err(FeedError::NoPositionBeforeOldest(0))
+        ));
+        skip_to_position(&feed, u64::MAX - 1).await?;
+        assert!(matches!(
+            feed.append(&item_titled("newer")).await,
+            Err(FeedError::NoPositionAfterNewest(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_order_key_that_is_not_a_position_fails_reads() -> Result<(), FeedError> {
+        let feed = new_feed().await;
+        let item = item_titled("item");
+        feed.append(&item).await?;
+        feed.order_sub()
+            .put(
+                &[0x80, 0, 0, 0, 0, 0, 0, 0, 0x80],
+                Some(item.key().as_bytes()),
+            )
+            .await?;
+        assert!(matches!(
+            items_newest_first(&feed).await,
             Err(FeedError::InvalidOrderKey(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -399,7 +538,10 @@ pub(crate) mod test {
         let feed = new_feed().await;
         let missing = item_titled("never stored");
         feed.order_sub()
-            .put(&position_from_index(0), Some(missing.key().as_bytes()))
+            .put(
+                &position_bytes(FIRST_POSITION),
+                Some(missing.key().as_bytes()),
+            )
             .await?;
 
         assert!(matches!(

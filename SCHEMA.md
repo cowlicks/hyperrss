@@ -113,7 +113,7 @@ Hyperbee's `sub()` works in both implementations:
 | Namespace | Subkey | Value |
 |---|---|---|
 | `key` | an item key: 16 bytes | the item, as JSON (layer 4) |
-| `order` | a position: opaque bytes | the item key at that position: 16 bytes |
+| `order` | a position: 8 bytes, a big-endian unsigned 64-bit integer | the item key at that position: 16 bytes |
 | `metadata` | the bytes `feed` | the feed's metadata, as JSON (layer 4) |
 
 **Item keys** are random version 4 UUIDs, as their 16 raw bytes. A key is chosen when the item is
@@ -122,10 +122,13 @@ created and never changes. Two items with the same key are the same item.
 **Order.** Iterating the `order` namespace in ascending byte order gives the feed's items from
 oldest to newest. That is the feed's order. Reversed, it is newest first.
 
-**Positions** are compared as bytes, and readers must treat them as opaque. Writers currently
-append at the 8-byte big-endian encoding of a counter, one more than the counter in the greatest
-existing position (the first item is at position 0). Bytes appended to a position sort after it
-and before the next one, which is how an item will be inserted between two others later.
+**Positions** are unsigned 64-bit integers, stored as exactly 8 big-endian bytes, so byte order is
+numeric order. A reader may fail on an `order` key of any other length. Readers need not interpret
+positions beyond ordering by them. Writers put a feed's first item at 2^63, the middle of the range;
+append each new item 2^32 after the greatest position, and prepend an item older than any held
+2^32 before the least. The gaps leave room to insert an item between two others, at a position
+between theirs, without moving either. Feeds written before this rule have their first item at 0
+and can take no prepends.
 
 **Consistency.** Every `order` value must name an item present in the `key` namespace, and a
 reader may fail on one that does not. An item in `key` with no `order` entry is not part of the

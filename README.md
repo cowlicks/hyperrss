@@ -115,14 +115,15 @@ and says the directory is in use.
 
 It can also publish: give **Import an RSS feed** a feed's URL and **Preview** shows what it holds
 (its entries, newest first, with their dates, durations and media sizes). Choose how many of the
-newest entries to start with (default 5; older ones are skipped for good, and an empty number
-takes every entry), and the preview marks them and adds up their download. **Import** and the app
+newest entries to start with (default 5; an empty number takes every entry), and the preview marks them and adds up their download. **Import** and the app
 mirrors it, media included, into a feed of its own that it follows, announces and serves,
 so others can follow it by its id. It checks the source for new entries every 10 minutes while
 open, importing every new entry however many arrived while it was closed, and keeps importing
 across restarts until the feed is unfollowed. Each imported feed's row shows how its import is
 going: the entry and file being downloaded, or when it last checked, what it found and when it
-checks next, or why the last check failed. **Check now** checks at once. **Edit import** on the feed
+checks next, or why the last check failed. **Check now** checks at once. When the source has
+entries older than those imported (left out by the starting number), the row says how many, and
+**Import N older** imports that many of them, the newest first, before the feed's oldest items. **Edit import** on the feed
 changes its source URL;
 the feed keeps its id, so followers keep it
 when a source moves or a subscriber token changes. The source URLs stay in

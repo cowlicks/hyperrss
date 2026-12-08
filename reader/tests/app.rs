@@ -293,8 +293,31 @@ async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
     .await?;
     assert_eq!(
         checked["appended"], 0,
-        "Post 1 is older, so never backfilled: {checked}"
+        "Post 1 is older, so not taken by a check: {checked}"
     );
+    assert_eq!(checked["older_entries_not_imported"], 1, "{checked}");
+
+    // Asked for, the older Post 1 is imported, in a check that begins at once.
+    let older_url = format!("{imports_url}/{feed_id}/older");
+    let (status, body) =
+        post_json(&http, &older_url, serde_json::json!({"max_entries": 0})).await?;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) =
+        post_json(&http, &older_url, serde_json::json!({"max_entries": 5})).await?;
+    assert_eq!(status, 200, "{body}");
+    let backfilled = wait_for_import(&http, &imports_url, &feed_id, |backfilled| {
+        backfilled["state"] == "imported" && backfilled["finished_at"] != checked["finished_at"]
+    })
+    .await?;
+    assert_eq!(backfilled["older_imported"], 1, "{backfilled}");
+    assert_eq!(backfilled["older_entries_not_imported"], 0, "{backfilled}");
+    let (status, body) = post_json(
+        &http,
+        &format!("{imports_url}/{}/older", common::UNREACHABLE_FEED_ID),
+        serde_json::json!({"max_entries": 5}),
+    )
+    .await?;
+    assert_eq!(status, 404, "{body}");
     let (status, body) = post_json(
         &http,
         &format!("{imports_url}/{}/check", common::UNREACHABLE_FEED_ID),
