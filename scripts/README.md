@@ -32,6 +32,7 @@ argument (debug builds are slow: about 2 MB/s). Each script's header documents i
 | `serve.sh <dir>` | One mirrored podcast served as RSS by an aggregator, to try in a podcast app. |
 | `live_check.sh <dir>` | An importer, then several aggregators joining one after another, each downloading the newest episode in full: sizes, times, SHA-256s, CPU, dropped connections. |
 | `seeding_demo.sh <dir>` | Listener B gets the whole feed from listener A with the importer stopped: seeding between listeners. |
+| `test_feed.py [--port 8765]` | A podcast feed served locally that gains an episode each time you press Enter. See below. |
 
 ## Running the desktop app on the test feeds
 
@@ -54,6 +55,26 @@ cargo run --release -p hyperrss-desktop -- --storage /tmp/hrss-app   # the app a
 ```
 
 Never run two instances on the same directory at once: they would share stores.
+
+## Testing imports by hand with a local feed
+
+```sh
+scripts/test_feed.py              # serves http://127.0.0.1:8765/feed.xml
+```
+
+A podcast feed with artwork and three episodes, each a real 60-second WAV tone of its own pitch,
+so a newly imported episode is easy to tell apart by ear. Files download at 1 MB/s (about 3
+seconds each) so the app's download progress is visible. In its terminal, Enter adds an episode
+dated now; `break` makes the feed answer 500 and `fix` undoes it; `list` and `quit`. The same is
+available over HTTP for scripts: `/admin/add`, `/admin/break`, `/admin/fix`. Options:
+`--port`, `--episodes`, `--seconds`, `--rate` (bytes per second, 0 for no limit).
+
+To try an import: run the app (`cargo run -p hyperrss-reader -- --storage /tmp/hrss-manual`, or
+the desktop app), paste the feed URL into **Import an RSS feed**, Preview, Import. Then press Enter
+in the feed's terminal and click **Check now** on the feed's row: the new episode imports, and it
+plays at the new pitch. The episode list is kept in `data/test_feed.json`, so a restarted feed
+carries on where it was; `--reset` starts it over (for a fresh app store too, since an app that
+imported before already knows the restarted episode ids).
 
 ### On the public DHT
 
