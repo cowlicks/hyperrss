@@ -38,7 +38,7 @@ BOOT=$(grep -o '127.0.0.1:[0-9]*' "$OUT/bootstrap.log")
 echo "bootstrap $BOOT"
 
 RUST_LOG="${LIVE_RUST_LOG:-}" "$HRSS/target/debug/examples/import" "$OUT/store-import" podcast \
-  "$FEED_URL" --bootstrap "$BOOT" --max-new-items 1 > "$OUT/import.log" 2>&1 &
+  "$FEED_URL" --bootstrap "$BOOT" --max-initial-items 1 > "$OUT/import.log" 2>&1 &
 IMPORT_PID=$!; PIDS+=($IMPORT_PID)
 for _ in $(seq 600); do grep -q "imported\|import failed" "$OUT/import.log" && break; sleep 0.5; done
 FEED=$(grep -A2 "feed id" "$OUT/import.log" | grep -oE '[A-Za-z0-9_-]{40,}')

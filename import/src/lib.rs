@@ -31,9 +31,16 @@
 //! Entries are put newest first: by published date when every entry has one, otherwise in the
 //! order the source lists them, which is newest first for almost every RSS and Atom feed. Entries
 //! are then taken until the first one already imported, so an entry older than the newest imported
-//! one is never imported, even if it was never seen. That is what keeps
-//! [`ImportOptions::max_new_items`] from backfilling skipped entries on the next poll. The new
-//! entries are appended oldest first, so the feed reads in the source's order.
+//! one is never imported, even if it was never seen. That is what keeps the entries
+//! [`ImportOptions::max_initial_items`] skipped on the first import from being backfilled later.
+//! The new entries are appended oldest first, so the feed reads in the source's order.
+//!
+//! The limit applies only while the feed holds no imported entry. After that, every new entry is
+//! imported however many arrived since the last pass (an importer that was not running for a
+//! week misses nothing), and a first import cut short by an error is completed by the next pass,
+//! which takes the entries newer than those it got. A source whose entries share no ids with
+//! what the feed holds (say, the import's URL changed to an unrelated feed) has every entry
+//! imported, as none of them is older than an imported one.
 //!
 //! The importer keeps no state of its own: each item records the source entry's id, and
 //! [`RssImporter::open`] rebuilds the set of imported ids from the feed. A URL is downloaded at most
@@ -167,12 +174,13 @@ pub enum ImportError {
 /// Options for an [`RssImporter`].
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
-    /// Import at most this many new entries per [`RssImporter::import_once`], the newest ones.
-    /// The older new entries are skipped for good (see the [crate docs](crate)), so on a first
-    /// import of a podcast with hundreds of episodes this keeps only the latest few.
+    /// On the first import into a feed (while it holds no imported entry), import at most this
+    /// many entries, the newest ones. The older ones are skipped for good (see the
+    /// [crate docs](crate)), so a podcast with hundreds of episodes starts with only the latest
+    /// few. Later passes import every new entry.
     ///
-    /// `None` (the default) imports every new entry.
-    pub max_new_items: Option<usize>,
+    /// `None` (the default) imports every entry the first time too.
+    pub max_initial_items: Option<usize>,
     /// Give up connecting to a server after this long. Defaults to 30 seconds.
     pub connect_timeout: Duration,
     /// Give up on a download when no data has arrived for this long. Bounds a stalled transfer
@@ -183,7 +191,7 @@ pub struct ImportOptions {
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
-            max_new_items: None,
+            max_initial_items: None,
             connect_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(60),
         }
@@ -266,6 +274,29 @@ pub struct ImportReport {
     pub metadata_updated: bool,
 }
 
+/// How far an [`RssImporter::import_once`] has got, as reported to
+/// [`RssImporter::report_progress_to`]'s callback: once the source is fetched, as each entry starts
+/// and is appended, and every [`PROGRESS_REPORT_BYTES`] of an enclosure's download.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ImportProgress {
+    /// How many entries this pass imports.
+    pub entries_to_import: usize,
+    /// How many of those are appended so far.
+    pub entries_imported: usize,
+    /// The title of the entry being imported now.
+    pub current_entry_title: Option<String>,
+    /// How much of the enclosure being downloaded now has arrived; 0 between downloads.
+    pub file_bytes_downloaded: u64,
+    /// That enclosure's size, if the server sent one.
+    pub file_bytes_expected: Option<u64>,
+}
+
+/// How many more bytes of an enclosure arrive between progress reports.
+pub const PROGRESS_REPORT_BYTES: u64 = 256 * 1024;
+
+/// What [`RssImporter::report_progress_to`] calls.
+type ProgressReporter = Box<dyn Fn(&ImportProgress) + Send + Sync>;
+
 /// What [`preview_source`] found in a source feed: what importing it would bring in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SourcePreview {
@@ -278,7 +309,7 @@ pub struct SourcePreview {
     pub link: Option<String>,
     /// The image an import would store as the feed's artwork, on the source's host.
     pub artwork_url: Option<String>,
-    /// Every entry, newest first: the order in which [`ImportOptions::max_new_items`] takes them.
+    /// Every entry, newest first: the order in which [`ImportOptions::max_initial_items`] takes them.
     pub entries: Vec<SourceEntryPreview>,
 }
 
@@ -300,7 +331,7 @@ pub struct SourceEntryPreview {
 
 /// Fetch the feed at `source_url` and describe what importing it would bring in, without importing
 /// anything. Entries are ordered, and enclosures found, exactly as [`RssImporter`] does, so the
-/// newest `max_new_items` here are the ones an import would take. Also the check that a URL is a
+/// newest `max_initial_items` here are the ones an import would take. Also the check that a URL is a
 /// feed before importing it.
 ///
 /// # Errors
@@ -359,23 +390,39 @@ async fn download_with_content_type(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<(Vec<u8>, Option<String>), ImportError> {
-    let to_error = |source| ImportError::Download {
-        url: url.to_string(),
-        source,
-    };
+    let (response, content_type) = start_download(http, url).await?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|source| download_error(url, source))?
+        .to_vec();
+    Ok((bytes, content_type))
+}
+
+/// The response to a `GET` of `url`, its body not yet read, and its `Content-Type`.
+async fn start_download(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(reqwest::Response, Option<String>), ImportError> {
     let response = http
         .get(url)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(to_error)?;
+        .map_err(|source| download_error(url, source))?;
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|content_type| content_type.to_str().ok())
         .map(ToString::to_string);
-    let bytes = response.bytes().await.map_err(to_error)?.to_vec();
-    Ok((bytes, content_type))
+    Ok((response, content_type))
+}
+
+fn download_error(url: &str, source: reqwest::Error) -> ImportError {
+    ImportError::Download {
+        url: url.to_string(),
+        source,
+    }
 }
 
 /// The source feed's image: its channel-level `<itunes:image>`, otherwise its RSS `<image>` or
@@ -395,7 +442,6 @@ fn entry_duration(entry: &Entry) -> Option<Duration> {
 }
 
 /// Imports one source feed into a writer [`Peer`]'s feed. See the [crate docs](crate).
-#[derive(Debug)]
 pub struct RssImporter<'peer> {
     peer: &'peer Peer,
     source_url: String,
@@ -406,6 +452,21 @@ pub struct RssImporter<'peer> {
     /// The key of each file downloaded in this [`RssImporter::import_once`], by the URL it was
     /// downloaded from. Emptied at the start of each pass, since a URL can serve new bytes later.
     blob_keys_by_url_this_pass: HashMap<String, BlobKey>,
+    /// How far the current [`RssImporter::import_once`] has got.
+    progress: ImportProgress,
+    report_progress: Option<ProgressReporter>,
+}
+
+impl std::fmt::Debug for RssImporter<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RssImporter")
+            .field("source_url", &self.source_url)
+            .field("options", &self.options)
+            .field("imported_source_ids", &self.imported_source_ids.len())
+            .field("progress", &self.progress)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'peer> RssImporter<'peer> {
@@ -438,7 +499,22 @@ impl<'peer> RssImporter<'peer> {
             http,
             imported_source_ids,
             blob_keys_by_url_this_pass: HashMap::new(),
+            progress: ImportProgress::default(),
+            report_progress: None,
         })
+    }
+
+    /// Call `report` with this importer's [`ImportProgress`] as each pass goes, replacing any
+    /// callback given before. It is called from within [`RssImporter::import_once`], so it should
+    /// return quickly.
+    pub fn report_progress_to(&mut self, report: impl Fn(&ImportProgress) + Send + Sync + 'static) {
+        self.report_progress = Some(Box::new(report));
+    }
+
+    fn report_progress(&self) {
+        if let Some(report) = &self.report_progress {
+            report(&self.progress);
+        }
     }
 
     /// Fetch the source feed once, update the feed's metadata if it changed, and append the new
@@ -463,13 +539,24 @@ impl<'peer> RssImporter<'peer> {
             new = new_entries.len(),
             "fetched source feed"
         );
+        self.progress = ImportProgress {
+            entries_to_import: new_entries.len(),
+            ..ImportProgress::default()
+        };
+        self.report_progress();
         for (source_id, entry) in new_entries {
+            self.progress.current_entry_title =
+                entry.title.as_ref().map(|text| text.content.clone());
+            self.report_progress();
             let item = self
                 .item_from_entry(source_id.clone(), entry, &source.feed_type)
                 .await?;
             self.peer.feed().append(&item).await?;
             self.imported_source_ids.insert(source_id);
             report.appended.push(item.key());
+            self.progress.entries_imported += 1;
+            self.progress.current_entry_title = None;
+            self.report_progress();
         }
         Ok(report)
     }
@@ -531,8 +618,10 @@ impl<'peer> RssImporter<'peer> {
             }
             new_entries.push((source_id, entry));
         }
-        if let Some(max_new_items) = self.options.max_new_items {
-            new_entries.truncate(max_new_items);
+        if let Some(max_initial_items) = self.options.max_initial_items
+            && self.imported_source_ids.is_empty()
+        {
+            new_entries.truncate(max_initial_items);
         }
         new_entries.reverse();
         new_entries
@@ -603,9 +692,37 @@ impl<'peer> RssImporter<'peer> {
         if let Some(blob_key) = self.blob_keys_by_url_this_pass.get(&url) {
             return Ok(blob_key.clone());
         }
-        let (bytes, sent_content_type) = self.download_with_content_type(&url).await?;
+        let (bytes, sent_content_type) = self.download_reporting_progress(&url).await?;
         self.store_file(url, declared_content_type.or(sent_content_type), &bytes)
             .await
+    }
+
+    /// [`download_with_content_type`], reporting the bytes as they arrive.
+    async fn download_reporting_progress(
+        &mut self,
+        url: &str,
+    ) -> Result<(Vec<u8>, Option<String>), ImportError> {
+        let (mut response, content_type) = start_download(&self.http, url).await?;
+        self.progress.file_bytes_expected = response.content_length();
+        self.progress.file_bytes_downloaded = 0;
+        self.report_progress();
+        let mut bytes = Vec::new();
+        let mut reported_at_bytes = 0;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|source| download_error(url, source))?
+        {
+            bytes.extend_from_slice(&chunk);
+            self.progress.file_bytes_downloaded = bytes.len() as u64;
+            if self.progress.file_bytes_downloaded - reported_at_bytes >= PROGRESS_REPORT_BYTES {
+                reported_at_bytes = self.progress.file_bytes_downloaded;
+                self.report_progress();
+            }
+        }
+        self.progress.file_bytes_downloaded = 0;
+        self.progress.file_bytes_expected = None;
+        Ok((bytes, content_type))
     }
 
     /// Download the file at `url` into the keyed blobs. A failed download is logged and gives

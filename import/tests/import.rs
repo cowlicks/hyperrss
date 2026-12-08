@@ -16,9 +16,9 @@ use corestore::Corestore;
 use futures_lite::StreamExt;
 use hyperrss::{BlobKey, FeedItem, Kind, Metadata, Peer};
 use hyperrss_import::{
-    FILE_KIND, FILE_KIND_VERSION, FileMetadata, ImportError, ImportOptions, RSS_FEED_KIND,
-    RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata, RssImporter,
-    RssItemData, RssItemMetadata,
+    FILE_KIND, FILE_KIND_VERSION, FileMetadata, ImportError, ImportOptions, ImportProgress,
+    RSS_FEED_KIND, RSS_FEED_KIND_VERSION, RSS_ITEM_KIND, RSS_ITEM_KIND_VERSION, RssFeedMetadata,
+    RssImporter, RssItemData, RssItemMetadata,
 };
 use serde_json::json;
 
@@ -447,10 +447,11 @@ async fn a_failed_enclosure_download_stops_the_pass_and_is_retried() -> TestResu
     Ok(())
 }
 
-/// The point of `max_new_items`: a podcast with a long back catalogue imports only its latest
-/// episodes, and the skipped ones are not backfilled by the next poll.
+/// The point of `max_initial_items`: a podcast with a long back catalogue imports only its latest
+/// episodes, and the skipped ones are not backfilled by the next poll. After the first import the
+/// limit no longer applies: more new entries than it arriving between polls are all imported.
 #[tokio::test]
-async fn max_new_items_keeps_the_newest_and_never_backfills() -> TestResult {
+async fn max_initial_items_limits_only_the_first_import_and_never_backfills() -> TestResult {
     let server = FixtureServer::start().await;
     server.set_entries(&[
         entry("one", 1, None),
@@ -460,7 +461,7 @@ async fn max_new_items_keeps_the_newest_and_never_backfills() -> TestResult {
     ]);
     let peer = writer_peer().await;
     let options = ImportOptions {
-        max_new_items: Some(2),
+        max_initial_items: Some(2),
         ..ImportOptions::default()
     };
     let mut importer = RssImporter::open(&peer, server.feed_url(), options).await?;
@@ -477,9 +478,69 @@ async fn max_new_items_keeps_the_newest_and_never_backfills() -> TestResult {
         entry("three", 3, None),
         entry("four", 4, None),
         entry("five", 5, None),
+        entry("six", 6, None),
+        entry("seven", 7, None),
     ]);
     importer.import_once().await?;
-    assert_eq!(imported_titles(&peer).await, ["three", "four", "five"]);
+    assert_eq!(
+        imported_titles(&peer).await,
+        ["three", "four", "five", "six", "seven"]
+    );
+
+    // A restarted importer reads what the feed holds, so the limit stays off.
+    server.set_entries(&[
+        entry("five", 5, None),
+        entry("six", 6, None),
+        entry("seven", 7, None),
+        entry("eight", 8, None),
+        entry("nine", 9, None),
+        entry("ten", 10, None),
+    ]);
+    let options = ImportOptions {
+        max_initial_items: Some(2),
+        ..ImportOptions::default()
+    };
+    let mut restarted = RssImporter::open(&peer, server.feed_url(), options).await?;
+    let report = restarted.import_once().await?;
+    assert_eq!(report.appended.len(), 3, "{report:?}");
+    Ok(())
+}
+
+/// Progress is reported as the pass goes: the entry count once the source is fetched, each entry
+/// as it starts, each enclosure's size as its download starts, and each entry once appended.
+#[tokio::test]
+async fn an_import_reports_its_progress() -> TestResult {
+    let server = FixtureServer::start().await;
+    server.add_file("one.mp3", b"first episode");
+    server.set_entries(&[entry("one", 1, Some("one.mp3")), entry("two", 2, None)]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let reported = reports.clone();
+    importer.report_progress_to(move |progress| reported.lock().unwrap().push(progress.clone()));
+
+    importer.import_once().await?;
+
+    let reports = reports.lock().unwrap().clone();
+    let progress = |entries_imported, title: Option<&str>, file_bytes_expected| ImportProgress {
+        entries_to_import: 2,
+        entries_imported,
+        current_entry_title: title.map(ToString::to_string),
+        file_bytes_downloaded: 0,
+        file_bytes_expected,
+    };
+    assert_eq!(
+        reports,
+        [
+            progress(0, None, None),
+            progress(0, Some("one"), None),
+            progress(0, Some("one"), Some(13)),
+            progress(1, None, None),
+            progress(1, Some("two"), None),
+            progress(2, None, None),
+        ]
+    );
     Ok(())
 }
 

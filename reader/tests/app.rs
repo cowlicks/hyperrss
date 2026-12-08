@@ -195,7 +195,7 @@ async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
     let (status, error) = post_json(
         &http,
         &imports_url,
-        serde_json::json!({"source_url": format!("{source}/not-a-feed"), "max_new_items": 2}),
+        serde_json::json!({"source_url": format!("{source}/not-a-feed"), "max_initial_items": 2}),
     )
     .await?;
     assert_eq!(status, 502, "{error}");
@@ -203,14 +203,14 @@ async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
     let (status, error) = post_json(
         &http,
         &imports_url,
-        serde_json::json!({"source_url": "ftp://example.com/rss.xml", "max_new_items": 2}),
+        serde_json::json!({"source_url": "ftp://example.com/rss.xml", "max_initial_items": 2}),
     )
     .await?;
     assert_eq!(status, 400, "{error}");
     let (status, error) = post_json(
         &http,
         &imports_url,
-        serde_json::json!({"source_url": format!("{source}/rss.xml"), "max_new_items": 0}),
+        serde_json::json!({"source_url": format!("{source}/rss.xml"), "max_initial_items": 0}),
     )
     .await?;
     assert_eq!(status, 400, "{error}");
@@ -222,7 +222,7 @@ async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
     );
 
     let new_import =
-        serde_json::json!({"source_url": format!("{source}/rss.xml"), "max_new_items": 2});
+        serde_json::json!({"source_url": format!("{source}/rss.xml"), "max_initial_items": 2});
     let (status, body) = post_json(&http, &imports_url, new_import.clone()).await?;
     assert_eq!(status, 201, "{body}");
     let started: Value = serde_json::from_str(&body)?;
@@ -236,7 +236,7 @@ async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
     assert_eq!(import["state"], "imported", "{import}");
     assert_eq!(import["appended"], 2, "{import}");
     assert_eq!(import["source_url"], format!("{source}/rss.xml"));
-    assert_eq!(import["max_new_items"], 2);
+    assert_eq!(import["max_initial_items"], 2);
 
     let (status, feed) =
         get_json(&http, &format!("{origin}/reader/feed?feed_id={feed_id}")).await?;
@@ -260,6 +260,30 @@ async fn the_app_imports_an_rss_feed_into_a_feed_it_follows() -> Result<()> {
     );
     let (_, imports) = get_json(&http, &imports_url).await?;
     assert_eq!(imports.as_array().unwrap().len(), 1, "{imports}");
+
+    // Check now: a check begins at once, and takes no new entries, as the source has none newer.
+    assert!(import["next_check_at"].is_string(), "{import}");
+    let check_url = format!("{imports_url}/{feed_id}/check");
+    let (status, body) = post_json(&http, &check_url, serde_json::json!({})).await?;
+    assert_eq!(status, 200, "{body}");
+    let checking: Value = serde_json::from_str(&body)?;
+    assert_eq!(checking["state"], "importing", "{checking}");
+    assert_eq!(checking["next_check_at"], Value::Null, "{checking}");
+    let checked = wait_for_import(&http, &imports_url, &feed_id, |checked| {
+        checked["state"] == "imported" && checked["finished_at"] != import["finished_at"]
+    })
+    .await?;
+    assert_eq!(
+        checked["appended"], 0,
+        "Post 1 is older, so never backfilled: {checked}"
+    );
+    let (status, body) = post_json(
+        &http,
+        &format!("{imports_url}/{}/check", common::UNREACHABLE_FEED_ID),
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(status, 404, "{body}");
 
     let unfollowed = http
         .delete(format!("{origin}/api/feeds/{feed_id}"))
@@ -291,7 +315,7 @@ async fn an_import_moves_to_a_new_source_url_and_keeps_its_feed() -> Result<()> 
     let (status, body) = post_json(
         &http,
         &imports_url,
-        serde_json::json!({"source_url": original_url, "max_new_items": 2}),
+        serde_json::json!({"source_url": original_url, "max_initial_items": 2}),
     )
     .await?;
     assert_eq!(status, 201, "{body}");
@@ -308,7 +332,7 @@ async fn an_import_moves_to_a_new_source_url_and_keeps_its_feed() -> Result<()> 
     let (status, body) = put_json(
         &http,
         &format!("{imports_url}/{feed_id}"),
-        serde_json::json!({"source_url": moved_url, "max_new_items": 2}),
+        serde_json::json!({"source_url": moved_url, "max_initial_items": 2}),
     )
     .await?;
     assert_eq!(status, 200, "{body}");
@@ -339,7 +363,7 @@ async fn an_import_moves_to_a_new_source_url_and_keeps_its_feed() -> Result<()> 
     let (status, body) = put_json(
         &http,
         &format!("{imports_url}/{}", common::UNREACHABLE_FEED_ID),
-        serde_json::json!({"source_url": moved_url, "max_new_items": 2}),
+        serde_json::json!({"source_url": moved_url, "max_initial_items": 2}),
     )
     .await?;
     assert_eq!(status, 404, "{body}");
@@ -347,7 +371,7 @@ async fn an_import_moves_to_a_new_source_url_and_keeps_its_feed() -> Result<()> 
     let (status, body) = post_json(
         &http,
         &imports_url,
-        serde_json::json!({"source_url": original_url, "max_new_items": 1}),
+        serde_json::json!({"source_url": original_url, "max_initial_items": 1}),
     )
     .await?;
     assert_eq!(status, 201, "a second import of the old URL: {body}");
@@ -359,7 +383,7 @@ async fn an_import_moves_to_a_new_source_url_and_keeps_its_feed() -> Result<()> 
     let (status, body) = put_json(
         &http,
         &format!("{imports_url}/{other_feed_id}"),
-        serde_json::json!({"source_url": moved_url, "max_new_items": 1}),
+        serde_json::json!({"source_url": moved_url, "max_initial_items": 1}),
     )
     .await?;
     assert_eq!(status, 409, "{body}");
@@ -401,7 +425,7 @@ async fn an_import_is_previewed_before_anything_is_created() -> Result<()> {
     let (status, body) = post_json(
         &http,
         &imports_url,
-        serde_json::json!({"source_url": source_url, "max_new_items": 1}),
+        serde_json::json!({"source_url": source_url, "max_initial_items": 1}),
     )
     .await?;
     assert_eq!(status, 201, "{body}");

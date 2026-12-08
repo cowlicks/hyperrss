@@ -5,7 +5,7 @@
 #
 # Usage: scripts/serve.sh <out-dir> [debug|release]
 #   FEED_URL       source feed (default https://feed.skeptoid.com/)
-#   MAX_NEW_ITEMS  episodes to mirror on the first import (default 3)
+#   MAX_INITIAL_ITEMS  episodes to mirror on the first import (default 3)
 #   LISTEN         the aggregator's address (default 127.0.0.1:8100). To reach it from a phone
 #                  on the same network, use 0.0.0.0:8100 and subscribe to
 #                  http://<this machine's LAN address>:8100/feeds/<feed>/rss.xml. Apps that fetch
@@ -21,7 +21,7 @@ case $OUT in *://*) echo "$0: '$OUT' looks like a URL; the first argument is the
 PROFILE=${2:-debug}
 HRSS=$(cd "$(dirname "$0")/.." && pwd)
 FEED_URL=${FEED_URL:-https://feed.skeptoid.com/}
-MAX_NEW_ITEMS=${MAX_NEW_ITEMS:-3}
+MAX_INITIAL_ITEMS=${MAX_INITIAL_ITEMS:-3}
 LISTEN=${LISTEN:-127.0.0.1:8100}
 export RUST_LOG=${LIVE_RUST_LOG:-warn}
 PROFILE_FLAG=$([ "$PROFILE" = release ] && echo --release)
@@ -40,9 +40,9 @@ PIDS+=($!)
 for _ in $(seq 50); do grep -q listening "$OUT/bootstrap.log" && break; sleep 0.1; done
 BOOT=$(grep -o '127.0.0.1:[0-9]*' "$OUT/bootstrap.log")
 
-echo "importing up to $MAX_NEW_ITEMS episodes of $FEED_URL (log: $OUT/import.log)..."
+echo "importing up to $MAX_INITIAL_ITEMS episodes of $FEED_URL (log: $OUT/import.log)..."
 "$HRSS/target/debug/examples/import" "$OUT/store-import" podcast "$FEED_URL" \
-  --bootstrap "$BOOT" --max-new-items "$MAX_NEW_ITEMS" > "$OUT/import.log" 2>&1 &
+  --bootstrap "$BOOT" --max-initial-items "$MAX_INITIAL_ITEMS" > "$OUT/import.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 1200); do grep -q "imported\|import failed" "$OUT/import.log" && break; sleep 0.5; done
 FEED=$(grep -A2 "feed id" "$OUT/import.log" | grep -oE '[A-Za-z0-9_-]{40,}')

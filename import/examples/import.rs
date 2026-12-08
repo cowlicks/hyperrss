@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Options: `--bootstrap <addr>` (a local DHT bootstrap node, see `hyperrss`'s `bootstrap`
-//! example), `--interval-secs <n>` (default 600) and `--max-new-items <n>` (default 5, so a
+//! example), `--interval-secs <n>` (default 600) and `--max-initial-items <n>` (default 5, so a
 //! first import of a long podcast keeps only its latest episodes).
 //!
 //! Read it with `hyperrss`'s `subscribe` example and the printed feed id.
@@ -23,27 +23,27 @@ struct Args {
     source_url: String,
     bootstrap: Option<SocketAddr>,
     interval: Duration,
-    max_new_items: usize,
+    max_initial_items: usize,
 }
 
 fn parse_args() -> Result<Args, Box<dyn Error>> {
     let mut positional = Vec::new();
     let mut bootstrap = None;
     let mut interval = Duration::from_secs(600);
-    let mut max_new_items = 5;
+    let mut max_initial_items = 5;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
         let mut value = || argv.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--bootstrap" => bootstrap = Some(value()?.parse()?),
             "--interval-secs" => interval = Duration::from_secs(value()?.parse()?),
-            "--max-new-items" => max_new_items = value()?.parse()?,
+            "--max-initial-items" => max_initial_items = value()?.parse()?,
             _ => positional.push(arg),
         }
     }
     let [store_dir, feed_name, source_url] = <[String; 3]>::try_from(positional).map_err(|_| {
         "usage: import <store-dir> <feed-name> <source-url> \
-         [--bootstrap <addr>] [--interval-secs <n>] [--max-new-items <n>]"
+         [--bootstrap <addr>] [--interval-secs <n>] [--max-initial-items <n>]"
     })?;
     Ok(Args {
         store_dir,
@@ -51,7 +51,7 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
         source_url,
         bootstrap,
         interval,
-        max_new_items,
+        max_initial_items,
     })
 }
 
@@ -75,7 +75,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("\n  feed id (share this):\n\n      {}\n", peer.feed_id());
 
     let options = ImportOptions {
-        max_new_items: Some(args.max_new_items),
+        max_initial_items: Some(args.max_initial_items),
         ..ImportOptions::default()
     };
     let mut importer = RssImporter::open(&peer, &args.source_url, options).await?;

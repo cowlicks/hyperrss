@@ -10,7 +10,7 @@
 #                                      are not imported again
 #                    <data-dir>/app    the app's store (followed feeds, downloaded episodes) and
 #                                      its log, hyperrss-desktop.log
-#   MAX_NEW_ITEMS  entries to import per feed on the first run (default 2)
+#   MAX_INITIAL_ITEMS  entries to import per feed on the first run (default 2)
 #   LIVE_RUST_LOG  RUST_LOG for the importers (default "warn")
 #   APP_RUST_LOG   RUST_LOG for the app (default "info")
 #   BOOTSTRAP      a DHT bootstrap node (ip:port), such as a public one, instead of a local one

@@ -116,7 +116,6 @@ button:disabled { opacity: 0.6; cursor: progress; }
   font: inherit; padding: 0.35rem 0.6rem; border-radius: 0.4rem;
   border: 1px solid var(--border); background: var(--card-background); color: var(--text);
 }
-.import-editor input[type=number] { flex: 0 0 4.5rem; }
 .link-button {
   background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit;
   font-size: 0.875rem;
@@ -137,3 +136,10 @@ button:disabled { opacity: 0.6; cursor: progress; }
 .preview-entries li .meta { margin-left: 0.5rem; }
 .preview-entries li.chosen { color: var(--text); }
 .preview-entries li.chosen::marker { color: var(--accent); font-weight: bold; }
+
+/* How an import into a feed is going, in its row of the feed list. */
+.import-status { margin: 0.4rem 0; }
+.import-download { display: flex; align-items: center; gap: 0.5rem; }
+.import-download progress { flex: 1; max-width: 16rem; accent-color: var(--accent); }
+.import-actions { display: flex; gap: 1rem; margin-top: 0.2rem; }
+.link-button:disabled { color: var(--muted-text); }

@@ -59,8 +59,8 @@ To mirror a real RSS or Atom feed instead of `publish`'s generated items:
 cargo run -p hyperrss-import --example import -- ./store-a mypodcast https://example.com/feed.xml
 ```
 
-It imports the newest 5 entries (`--max-new-items`), re-polls every 10 minutes
-(`--interval-secs`), and takes `--bootstrap` like the others.
+Its first import takes the newest 5 entries (`--max-initial-items`). It re-polls every 10 minutes
+(`--interval-secs`), taking every new entry, and takes `--bootstrap` like the others.
 
 To listen in an existing podcast or feed app, run the aggregator, following the feed id:
 
@@ -110,12 +110,16 @@ and says the directory is in use.
 
 It can also publish: give **Import an RSS feed** a feed's URL and **Preview** shows what it holds
 (its entries, newest first, with their dates, durations and media sizes). Choose how many of the
-newest entries to take (default 5; older ones are skipped for good, and an empty number takes
-every entry), and the preview marks them and adds up their download. **Import** and the app
+newest entries to start with (default 5; older ones are skipped for good, and an empty number
+takes every entry), and the preview marks them and adds up their download. **Import** and the app
 mirrors it, media included, into a feed of its own that it follows, announces and serves,
 so others can follow it by its id. It checks the source for new entries every 10 minutes while
-open, and keeps importing across restarts until the feed is unfollowed. **Edit import** on the feed
-changes its source URL or how many entries it takes; the feed keeps its id, so followers keep it
+open, importing every new entry however many arrived while it was closed, and keeps importing
+across restarts until the feed is unfollowed. Each imported feed's row shows how its import is
+going: the entry and file being downloaded, or when it last checked, what it found and when it
+checks next, or why the last check failed. **Check now** checks at once. **Edit import** on the feed
+changes its source URL;
+the feed keeps its id, so followers keep it
 when a source moves or a subscriber token changes. The source URLs stay in
 `rss_imports.json` in the storage directory, never in the feed, since they can be private (a paid
 podcast's carries a subscriber's token).

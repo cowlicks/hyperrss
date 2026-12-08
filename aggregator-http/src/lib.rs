@@ -35,13 +35,20 @@
 //! - `GET /api/imports/preview?source_url=https://…`: what importing that URL would bring in, as an
 //!   [`ImportPreview`], so the user can decide how many entries to take. Fetches the source;
 //!   creates nothing.
-//! - `POST /api/imports` with [`ImportSettings`], `{"source_url": "https://…", "max_new_items":
+//! - `POST /api/imports` with [`ImportSettings`], `{"source_url": "https://…", "max_initial_items":
 //!   5}`: checks that the URL is a feed, creates the feed it is imported into, and starts
 //!   importing. `201` with an [`ImportStarted`], or `200` with `"newly_imported": false` if a
 //!   followed feed already imports that URL.
 //! - `PUT /api/imports/{feed_id}` with [`ImportSettings`]: changes an import's source URL or limit.
 //!   `200` with its [`ImportStatus`]; `404` if no followed feed has that id's import, `409` if
 //!   another import already has the URL.
+//! - `POST /api/imports/{feed_id}/check`: check the import's source for new entries now
+//!   ([`RssImports::check_now`]); nothing if it is checking already. `200` with its
+//!   [`ImportStatus`], `404` if no followed feed has that id's import.
+//!
+//! An [`ImportStatus`] says how the import is going (`"state"`: `importing` with its `progress`
+//! once the source is fetched, `imported`, or `failed` with the `error`) and when it next checks
+//! (`next_check_at`).
 //!
 //! For all of them, `400` for a URL that is not http or https or a limit of 0, and `502` for a
 //! source that cannot be fetched or is not a feed.
@@ -181,6 +188,7 @@ pub fn import_routes(imports: RssImports) -> Router {
         .route("/api/imports", get(api_imports).post(api_start_import))
         .route("/api/imports/preview", get(api_preview_import))
         .route("/api/imports/{feed_id}", put(api_update_import))
+        .route("/api/imports/{feed_id}/check", post(api_check_import_now))
         .with_state(imports)
 }
 
@@ -428,6 +436,13 @@ async fn api_update_import(
     Json(settings): Json<ImportSettings>,
 ) -> Result<Json<ImportStatus>, HttpError> {
     Ok(Json(imports.update(&feed_id, settings).await?))
+}
+
+async fn api_check_import_now(
+    State(imports): State<RssImports>,
+    Path(feed_id): Path<String>,
+) -> Result<Json<ImportStatus>, HttpError> {
+    Ok(Json(imports.check_now(&feed_id)?))
 }
 
 /// `DELETE /api/feeds/{feed_id}`: unfollow a feed. `204 No Content`, or `404 Not Found` if it was

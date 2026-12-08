@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Mirror the test feeds (scripts/test_feeds.txt) into hyperrss feeds and keep their importers
-# running, the newest MAX_NEW_ITEMS entries of each. Prints each feed's id, and the command to
+# running, the newest MAX_INITIAL_ITEMS entries of each. Prints each feed's id, and the command to
 # follow them in the app, then keeps everything running (and re-polling) until Ctrl-C.
 #
 # Usage: scripts/import_feeds.sh <out-dir> [debug|release]
-#   MAX_NEW_ITEMS  entries to import per feed on the first run (default 2)
+#   MAX_INITIAL_ITEMS  entries to import per feed on the first run (default 2)
 #   BOOTSTRAP      an existing DHT bootstrap node (ip:port) to use instead of starting one here,
 #                  such as a public one (see scripts/README.md)
 #   FEEDS_FILE     the feeds to mirror (default scripts/test_feeds.txt)
@@ -20,7 +20,7 @@ OUT=${1:?usage: $0 <out-dir> [debug|release]}
 case $OUT in *://*) echo "$0: '$OUT' looks like a URL; the first argument is the output directory" >&2; exit 2;; esac
 PROFILE=${2:-debug}
 HRSS=$(cd "$(dirname "$0")/.." && pwd)
-MAX_NEW_ITEMS=${MAX_NEW_ITEMS:-2}
+MAX_INITIAL_ITEMS=${MAX_INITIAL_ITEMS:-2}
 export RUST_LOG=${LIVE_RUST_LOG:-warn}
 PROFILE_FLAG=$([ "$PROFILE" = release ] && echo --release)
 
@@ -56,9 +56,9 @@ echo "DHT bootstrap node: $BOOT"
 
 for feed in "${FEEDS[@]}"; do
   read -r name url <<< "$feed"
-  echo "importing the newest $MAX_NEW_ITEMS of $name ($url)..."
+  echo "importing the newest $MAX_INITIAL_ITEMS of $name ($url)..."
   "$EXAMPLES/import" "$OUT/store-$name" "$name" "$url" \
-    --bootstrap "$BOOT" --max-new-items "$MAX_NEW_ITEMS" > "$OUT/$name.log" 2>&1 &
+    --bootstrap "$BOOT" --max-initial-items "$MAX_INITIAL_ITEMS" > "$OUT/$name.log" 2>&1 &
   PIDS+=($!)
 done
 

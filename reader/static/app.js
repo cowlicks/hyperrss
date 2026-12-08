@@ -287,22 +287,77 @@ function feedState(status, isOwnFeed) {
   return { online, text: `${peers} · ${update}` };
 }
 
-// How an RSS import into this feed is going, as a line for its row.
-function importLine(feedImport) {
-  const source = `Imported from ${feedImport.source_url}`;
+// "N new entries", "1 new entry", "no new entries".
+function newEntriesText(count) {
+  return count === 0 ? "no new entries" : `${count} new entr${count === 1 ? "y" : "ies"}`;
+}
+
+// How a check under way is going: "Checking the source…", or "Importing 2 of 5: <title>" with the
+// download of its file.
+function renderImportProgress(progress) {
+  if (!progress || progress.entries_to_import === 0) {
+    return [element("p", { className: "meta", textContent: "Checking the source for new entries…" })];
+  }
+  const step = Math.min(progress.entries_imported + 1, progress.entries_to_import);
+  const title = progress.current_entry_title ? `: ${progress.current_entry_title}` : "";
+  const parts = [element("p", { className: "meta", textContent: `Importing ${step} of ${progress.entries_to_import}${title}` })];
+  if (progress.file_bytes_downloaded > 0) {
+    const expected = progress.file_bytes_expected;
+    parts.push(element("div", { className: "import-download" }, [
+      element("progress", expected ? { max: expected, value: progress.file_bytes_downloaded } : {}),
+      element("span", {
+        className: "meta",
+        textContent: expected
+          ? `${formatBytes(progress.file_bytes_downloaded)} of ${formatBytes(expected)}`
+          : formatBytes(progress.file_bytes_downloaded),
+      }),
+    ]));
+  }
+  return parts;
+}
+
+// How an RSS import into this feed is going, for its row: where it imports from, the check under
+// way or how the last one went, when the next one is, and buttons to check now or edit it.
+function renderImportStatus(feedImport) {
+  const children = [element("p", { className: "meta", textContent: `Imported from ${feedImport.source_url}` })];
+  const nextCheck = feedImport.next_check_at
+    ? ` Next check at ${new Date(feedImport.next_check_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`
+    : "";
   switch (feedImport.state) {
     case "importing":
-      return { text: `${source} · importing…`, problem: false };
-    case "imported": {
-      const appended = feedImport.appended === 0
-        ? "no new entries"
-        : `${feedImport.appended} new entr${feedImport.appended === 1 ? "y" : "ies"}`;
-      return { text: `${source} · ${appended} at ${formatDate(feedImport.finished_at)}`, problem: false };
-    }
+      children.push(...renderImportProgress(feedImport.progress));
+      break;
+    case "imported":
+      children.push(element("p", {
+        className: "meta",
+        textContent: `Checked ${formatDate(feedImport.finished_at)}: ${newEntriesText(feedImport.appended)}.${nextCheck}`,
+      }));
+      break;
     case "failed":
-      return { text: `${source} · import failed: ${feedImport.error}`, problem: true };
-    default:
-      return { text: `${source} · ${feedImport.state}`, problem: false };
+      children.push(element("p", {
+        className: "meta problem",
+        textContent: `The check at ${formatDate(feedImport.failed_at)} failed: ${feedImport.error}.${nextCheck}`,
+      }));
+      break;
+  }
+  const checkNowButton = element("button", {
+    type: "button", className: "link-button", textContent: "Check now", disabled: feedImport.state === "importing",
+  });
+  checkNowButton.addEventListener("click", () => checkImportNow(feedImport.feed_id, checkNowButton));
+  const editButton = element("button", { type: "button", className: "link-button", textContent: "Edit import" });
+  editButton.addEventListener("click", () => openImportEditor(feedImport));
+  children.push(element("div", { className: "import-actions" }, [checkNowButton, editButton]));
+  return element("div", { className: "import-status" }, children);
+}
+
+async function checkImportNow(feedId, button) {
+  button.disabled = true;
+  try {
+    await callApi("POST", `/api/imports/${encodeURIComponent(feedId)}/check`);
+    await showFeedList();
+  } catch (error) {
+    showListMessage(`Could not check it: ${error.message || error}`, true);
+    button.disabled = false;
   }
 }
 
@@ -317,15 +372,7 @@ function renderFeedRow(status, feedImport) {
   });
   const children = [element("h2", {}, [titleLink]), element("p", { className: "meta" }, [badge])];
   if (feedImport) {
-    const line = importLine(feedImport);
-    children.push(element("p", { className: line.problem ? "meta problem" : "meta", textContent: line.text }));
-    if (importEditor?.feedId === status.feed_id) {
-      children.push(importEditor.form);
-    } else {
-      const editButton = element("button", { type: "button", className: "link-button", textContent: "Edit import" });
-      editButton.addEventListener("click", () => openImportEditor(feedImport));
-      children.push(editButton);
-    }
+    children.push(importEditor?.feedId === status.feed_id ? importEditor.form : renderImportStatus(feedImport));
   }
   if (status.last_update.state === "failed") {
     children.push(element("p", { className: "meta problem", textContent: status.last_update.error }));
@@ -568,7 +615,7 @@ function renderImportPreview(preview) {
     ]),
     mediaText,
     element("p", { className: "meta", textContent:
-      "Older entries are skipped. New entries are checked for every 10 minutes while the app is open." }),
+      "Older entries are skipped for good. After this, every new entry is imported: the app checks every 10 minutes while it is open." }),
   ]);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -577,11 +624,12 @@ function renderImportPreview(preview) {
     try {
       await callApi("POST", "/api/imports", {
         source_url: preview.source_url,
-        max_new_items: countInput.value === "" ? null : Number(countInput.value),
+        max_initial_items: countInput.value === "" ? null : Number(countInput.value),
       });
       document.getElementById("import-source-url").value = "";
       closeImportPreview();
-      showListMessage("Importing. Its entries appear below as they are imported; a podcast's take a few minutes.");
+      // Its row shows how the import is going.
+      showListMessage("");
       await showFeedList();
     } catch (error) {
       showListMessage(`Could not import it: ${error.message || error}`, true);
@@ -594,7 +642,7 @@ function renderImportPreview(preview) {
   section.hidden = false;
 }
 
-// The import whose source URL and limit are being edited: `{ feedId, form }`. The form is kept
+// The import whose source URL is being edited: `{ feedId, form }`. The form is kept
 // across the list's re-renders (it is re-rendered every few seconds while anything imports), so
 // what has been typed survives them.
 let importEditor = null;
@@ -603,19 +651,11 @@ function openImportEditor(feedImport) {
   const urlInput = element("input", {
     type: "url", required: true, value: feedImport.source_url, autocomplete: "off", spellcheck: false,
   });
-  const maxInput = element("input", {
-    type: "number", min: 1, value: feedImport.max_new_items ?? "",
-    title: "How many of the newest new entries each check imports. Empty imports every entry.",
-  });
   const saveButton = element("button", { type: "submit", textContent: "Save" });
   const cancelButton = element("button", { type: "button", textContent: "Cancel" });
   const form = element("form", { className: "import-editor" }, [
     element("label", {}, ["Source URL", urlInput]),
-    element("div", { className: "follow-row" }, [
-      element("label", {}, ["newest ", maxInput]),
-      saveButton,
-      cancelButton,
-    ]),
+    element("div", { className: "follow-row" }, [saveButton, cancelButton]),
   ]);
   cancelButton.addEventListener("click", closeImportEditor);
   form.addEventListener("submit", async (event) => {
@@ -627,7 +667,8 @@ function openImportEditor(feedImport) {
     try {
       await callApi("PUT", `/api/imports/${encodeURIComponent(feedImport.feed_id)}`, {
         source_url: sourceUrl,
-        max_new_items: maxInput.value === "" ? null : Number(maxInput.value),
+        // Only the first import uses it, so it is kept as it was.
+        max_initial_items: feedImport.max_initial_items,
       });
       showListMessage(urlChanged ? "Saved. The feed keeps its id; checking the new source now." : "Saved.");
       importEditor = null;
