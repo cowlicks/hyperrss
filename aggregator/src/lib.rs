@@ -47,8 +47,8 @@ use tokio::{sync::OnceCell, task::JoinHandle};
 use tracing::{debug, info, warn};
 
 pub use imports::{
-    IMPORTS_FILE, ImportPreview, ImportSettings, ImportStarted, ImportState, ImportStatus,
-    POLL_INTERVAL, RssImportError, RssImports, RssImportsDriver,
+    DOWNLOADS_DIR, IMPORTS_FILE, ImportPreview, ImportSettings, ImportStarted, ImportState,
+    ImportStatus, POLL_INTERVAL, RssImportError, RssImports, RssImportsDriver,
 };
 pub use rss::{RssDocumentError, rss_document};
 pub use status::{FeedStatus, FeedSummary, ItemSummary, LastUpdate};

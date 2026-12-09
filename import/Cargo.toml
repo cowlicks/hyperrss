@@ -22,6 +22,13 @@ sha2 = "0.10"
 thiserror = "1"
 tracing = "0.1.40"
 lol_html = "3.0.3"
+# Each enclosure is downloaded to an anonymous file in `ImportOptions::download_dir` before it is
+# stored, which the OS deletes even if the process dies.
+tempfile = "3.10.0"
+# The runtime reqwest already runs on: its async files, for those downloads.
+tokio = { version = "1", features = ["fs", "io-util"] }
+# Reads that file as the futures `AsyncRead` `KeyedBlobs::put_reader` takes.
+tokio-util = { version = "0.7", features = ["compat"] }
 
 [dev-dependencies]
 axum = "0.8"

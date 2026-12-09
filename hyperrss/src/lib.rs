@@ -18,7 +18,9 @@ mod keyed_blobs;
 mod peer;
 mod swarm;
 
-pub use blob_key::{BLOB_REFERENCE_PREFIX, BlobKey, InvalidBlobKey, InvalidBlobReference};
+pub use blob_key::{
+    BLOB_REFERENCE_PREFIX, BlobHasher, BlobKey, InvalidBlobKey, InvalidBlobReference,
+};
 pub use feed::{Feed, FeedError};
 pub use item::{FeedItem, ItemKey, Kind, Metadata};
 pub use keyed_blobs::{BlobEntry, BlobPutOutcome, KeyedBlobs, KeyedBlobsError};

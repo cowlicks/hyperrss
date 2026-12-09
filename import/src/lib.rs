@@ -63,6 +63,11 @@
 //!
 //! # Files
 //!
+//! An enclosure is downloaded to an anonymous temporary file in [`ImportOptions::download_dir`],
+//! its key worked out as it arrives, and stored from there once complete, so an enclosure of any
+//! size passes through memory a little at a time, and a download that fails part way, or a file
+//! already stored, writes nothing to the feed's blobs.
+//!
 //! A failed enclosure download stops the pass at its entry, so the next pass retries it, unless the
 //! failure looks permanent: an enclosure whose server answers `404 Not Found` or `410 Gone`, or
 //! that failed in [`ENCLOSURE_DOWNLOAD_ATTEMPTS`] passes in a row, is left out of its entry, which
@@ -92,12 +97,15 @@ pub mod html_media;
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     time::Duration,
 };
 
 use feed_rs::model::{Entry, Feed as SourceFeed, FeedType, Link, MediaContent, Text};
 use futures_lite::StreamExt;
-use hyperrss::{BlobKey, FeedError, FeedItem, ItemKey, KeyedBlobsError, Kind, Metadata, Peer};
+use hyperrss::{
+    BlobHasher, BlobKey, FeedError, FeedItem, ItemKey, KeyedBlobsError, Kind, Metadata, Peer,
+};
 use lol_html::errors::RewritingError;
 use quick_xml::{
     XmlVersion,
@@ -107,6 +115,8 @@ use quick_xml::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio_util::compat::TokioAsyncReadCompatExt;
 
 use crate::html_media::{decode_html_attribute, media_urls_in_html, rewrite_media_urls_in_html};
 use tracing::{debug, info, warn};
@@ -135,6 +145,18 @@ pub enum ImportError {
     /// Building the HTTP client failed.
     #[error("could not build the HTTP client: {0}")]
     HttpClient(#[source] reqwest::Error),
+    /// Writing an enclosure being downloaded to a file in [`ImportOptions::download_dir`] failed,
+    /// say because the disk is full.
+    #[error("could not save the download of {url} in {}: {source}", download_dir.display())]
+    SaveDownload {
+        /// What was being downloaded.
+        url: String,
+        /// Where.
+        download_dir: PathBuf,
+        /// Why it failed.
+        #[source]
+        source: std::io::Error,
+    },
     /// Fetching the source feed or an enclosure failed, including an HTTP error status.
     #[error("could not download {url}: {source}")]
     Download {
@@ -207,6 +229,11 @@ pub struct ImportOptions {
     /// Give up on a download when no data has arrived for this long. Bounds a stalled transfer
     /// without bounding a large one. Defaults to 60 seconds.
     pub read_timeout: Duration,
+    /// Where enclosures are downloaded to before they are stored, as anonymous files the OS
+    /// deletes once closed. It needs room for the largest enclosure. Defaults to the system's
+    /// temporary directory, which on many Linux systems is held in memory (`tmpfs`): give a
+    /// directory on the disk the feed is stored on.
+    pub download_dir: PathBuf,
 }
 
 impl Default for ImportOptions {
@@ -215,6 +242,7 @@ impl Default for ImportOptions {
             max_initial_items: None,
             connect_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(60),
+            download_dir: std::env::temp_dir(),
         }
     }
 }
@@ -508,6 +536,16 @@ fn entry_duration(entry: &Entry) -> Option<Duration> {
             .duration
             .or_else(|| media.content.iter().find_map(|content| content.duration))
     })
+}
+
+/// An enclosure downloaded by [`RssImporter::download_to_file`]: the file holding it, read from its
+/// start, which the OS deletes once it is closed.
+struct Download {
+    file: tokio::fs::File,
+    blob_key: BlobKey,
+    byte_length: u64,
+    /// The `Content-Type` its server sent.
+    content_type: Option<String>,
 }
 
 /// Imports one source feed into a writer [`Peer`]'s feed. See the [crate docs](crate).
@@ -929,37 +967,77 @@ impl<'peer> RssImporter<'peer> {
         if let Some(blob_key) = self.blob_keys_by_url_this_pass.get(&url) {
             return Ok(blob_key.clone());
         }
-        let (bytes, sent_content_type) = self.download_reporting_progress(&url).await?;
-        self.store_file(url, declared_content_type.or(sent_content_type), &bytes)
-            .await
+        let download = self.download_to_file(&url).await?;
+        let outcome = self
+            .peer
+            .keyed_blobs()
+            .put_reader(
+                download.blob_key,
+                download.file.compat(),
+                Some(
+                    FileMetadata {
+                        content_type: declared_content_type.or(download.content_type),
+                    }
+                    .into_metadata(),
+                ),
+            )
+            .await?;
+        debug!(
+            %url,
+            blob_key = %outcome.blob_key,
+            bytes = download.byte_length,
+            newly_stored = outcome.newly_stored,
+            "stored enclosure"
+        );
+        self.blob_keys_by_url_this_pass
+            .insert(url, outcome.blob_key.clone());
+        Ok(outcome.blob_key)
     }
 
-    /// [`download_with_content_type`], reporting the bytes as they arrive.
-    async fn download_reporting_progress(
-        &mut self,
-        url: &str,
-    ) -> Result<(Vec<u8>, Option<String>), ImportError> {
+    /// Download `url` to an anonymous file in [`ImportOptions::download_dir`], working out its key
+    /// and reporting the bytes as they arrive. Returns it with the file read from its start.
+    async fn download_to_file(&mut self, url: &str) -> Result<Download, ImportError> {
         let (mut response, content_type) = start_download(&self.http, url).await?;
+        let save_error = |source| ImportError::SaveDownload {
+            url: url.to_string(),
+            download_dir: self.options.download_dir.clone(),
+            source,
+        };
+        let mut file = tokio::fs::File::from_std(
+            tempfile::tempfile_in(&self.options.download_dir).map_err(save_error)?,
+        );
         self.progress.file_bytes_expected = response.content_length();
         self.progress.file_bytes_downloaded = 0;
         self.report_progress();
-        let mut bytes = Vec::new();
+        let mut hasher = BlobHasher::default();
+        let mut byte_length = 0;
         let mut reported_at_bytes = 0;
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|source| download_error(url, source))?
         {
-            bytes.extend_from_slice(&chunk);
-            self.progress.file_bytes_downloaded = bytes.len() as u64;
-            if self.progress.file_bytes_downloaded - reported_at_bytes >= PROGRESS_REPORT_BYTES {
-                reported_at_bytes = self.progress.file_bytes_downloaded;
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.map_err(save_error)?;
+            byte_length += chunk.len() as u64;
+            self.progress.file_bytes_downloaded = byte_length;
+            if byte_length - reported_at_bytes >= PROGRESS_REPORT_BYTES {
+                reported_at_bytes = byte_length;
                 self.report_progress();
             }
         }
+        file.flush().await.map_err(save_error)?;
+        file.seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(save_error)?;
         self.progress.file_bytes_downloaded = 0;
         self.progress.file_bytes_expected = None;
-        Ok((bytes, content_type))
+        Ok(Download {
+            file,
+            blob_key: hasher.finish(),
+            byte_length,
+            content_type,
+        })
     }
 
     /// Download the file at `url` into the keyed blobs. A failed download is logged and gives

@@ -28,10 +28,29 @@ pub struct InvalidBlobKey(pub String);
 #[error("{0:?} is not a blob reference, which is {BLOB_REFERENCE_PREFIX} and a blob key")]
 pub struct InvalidBlobReference(pub String);
 
+/// Works out a [`BlobKey`] from a blob's bytes as they arrive, for a blob too large to hold in
+/// memory: [`BlobHasher::update`] with each piece in order, then [`BlobHasher::finish`].
+#[derive(Debug, Clone, Default)]
+pub struct BlobHasher(Sha256);
+
+impl BlobHasher {
+    /// Take in the next piece of the blob.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The key of the blob made of every piece taken in.
+    pub fn finish(self) -> BlobKey {
+        BlobKey(data_encoding::HEXLOWER.encode(&self.0.finalize()))
+    }
+}
+
 impl BlobKey {
     /// The key of a blob with these bytes.
     pub fn of_blob(blob: &[u8]) -> Self {
-        Self(data_encoding::HEXLOWER.encode(&Sha256::digest(blob)))
+        let mut hasher = BlobHasher::default();
+        hasher.update(blob);
+        hasher.finish()
     }
 
     /// The key as 64 lowercase hex digits, which are also its bytes in `blob_keys`.

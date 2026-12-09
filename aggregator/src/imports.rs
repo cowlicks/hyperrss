@@ -23,6 +23,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// File in the aggregator's storage directory listing the imports, as a JSON array of
 /// [`ImportSettings`] with their feed ids.
 pub const IMPORTS_FILE: &str = "rss_imports.json";
+/// Directory in the aggregator's storage directory that imports download enclosures to before
+/// storing them, on the same disk as the feeds. It holds only anonymous files, which the OS
+/// deletes once closed, so it is empty whenever nothing is downloading.
+pub const DOWNLOADS_DIR: &str = "downloads";
 
 /// Errors from [`RssImports`].
 #[derive(Error, Debug)]
@@ -203,6 +207,8 @@ impl Import {
 struct Shared {
     aggregator: Arc<Aggregator>,
     imports_file: PathBuf,
+    /// [`DOWNLOADS_DIR`], made by [`RssImports::open`].
+    downloads_dir: PathBuf,
     /// Every import, in the order they were added. The source of truth for [`IMPORTS_FILE`].
     imports: Mutex<Vec<Import>>,
     /// To [`RssImportsDriver::run`], the feed id of each new import. Held here, so the driver
@@ -246,10 +252,15 @@ impl RssImports {
     ///
     /// # Errors
     /// [`RssImportError::Storage`] or [`RssImportError::ImportsFile`] if [`IMPORTS_FILE`] cannot
-    /// be read.
+    /// be read, and [`RssImportError::Storage`] if [`DOWNLOADS_DIR`] cannot be made.
     pub fn open(aggregator: Arc<Aggregator>) -> Result<(Self, RssImportsDriver), RssImportError> {
         let imports_file = aggregator.storage_dir.join(IMPORTS_FILE);
         let saved = read_saved_imports(&imports_file)?;
+        let downloads_dir = aggregator.storage_dir.join(DOWNLOADS_DIR);
+        std::fs::create_dir_all(&downloads_dir).map_err(|source| RssImportError::Storage {
+            path: downloads_dir.clone(),
+            source,
+        })?;
         let feed_ids = saved.iter().map(|saved| saved.feed_id.clone()).collect();
         let imports = saved
             .into_iter()
@@ -259,6 +270,7 @@ impl RssImports {
         let shared = Arc::new(Shared {
             aggregator,
             imports_file,
+            downloads_dir,
             imports: Mutex::new(imports),
             start_import,
         });
@@ -662,6 +674,7 @@ async fn check_source<'peer>(
         *importer = None;
         let options = ImportOptions {
             max_initial_items: settings.max_initial_items,
+            download_dir: shared.downloads_dir.clone(),
             ..ImportOptions::default()
         };
         let mut opened = RssImporter::open(peer, settings.source_url.clone(), options)

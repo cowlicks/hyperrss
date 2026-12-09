@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Peer::update`.
 - `Peer::connected_peer_count`.
 - `Feed::prepend`: add an item before the oldest, for history older than anything the feed holds.
+- `KeyedBlobs::put_reader`: store a blob from any `AsyncRead` under a key worked out beforehand,
+  holding only a few blocks in memory; skips reading if the key is stored, and checks the bytes
+  hash to the key (`KeyedBlobsError::WrongKey`). `KeyedBlobs::put` is now `put_reader` of the
+  slice. Needs `hyperblobs::Hyperblobs::put_reader` (unreleased).
+- `BlobHasher`: works out a `BlobKey` from a blob's bytes as they arrive.
 - `BlobKey`: a blob's key, the SHA-256 of its bytes, written in JSON as a blob reference
   (`hyperrss-blob:<sha256>`). `BlobEntry`, the value stored under it, with the blob's `Metadata`;
   `BlobEntry::content_type` reads its type by the `content_type` convention.

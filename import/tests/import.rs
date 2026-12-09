@@ -66,6 +66,8 @@ struct ServerState {
     files: HashMap<String, Vec<u8>>,
     /// Files answered with a 500 instead of their bytes.
     failing_files: HashSet<String>,
+    /// Files whose download breaks off after half their bytes.
+    truncated_files: HashSet<String>,
     /// How many times each file was requested.
     file_requests: HashMap<String, usize>,
     /// File name of the channel's `<itunes:image>`, served under `/files/`.
@@ -129,6 +131,15 @@ impl FixtureServer {
 
     fn full_feed_responses(&self) -> usize {
         self.state.lock().unwrap().full_feed_responses
+    }
+
+    fn set_truncated(&self, name: &str, truncated: bool) {
+        let mut state = self.state.lock().unwrap();
+        if truncated {
+            state.truncated_files.insert(name.to_string());
+        } else {
+            state.truncated_files.remove(name);
+        }
     }
 
     fn set_failing(&self, name: &str, failing: bool) {
@@ -243,7 +254,7 @@ async fn serve_feed(
 async fn serve_file(
     State((state, _)): State<AppState>,
     Path(name): Path<String>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let mut state = state.lock().unwrap();
     *state.file_requests.entry(name.clone()).or_default() += 1;
     let content_type = if name.ends_with(".png") {
@@ -255,11 +266,19 @@ async fn serve_file(
     };
     let headers = [("content-type", content_type)];
     if state.failing_files.contains(&name) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, headers, Vec::new());
+        return (StatusCode::INTERNAL_SERVER_ERROR, headers, Vec::new()).into_response();
     }
     match state.files.get(&name) {
-        Some(bytes) => (StatusCode::OK, headers, bytes.clone()),
-        None => (StatusCode::NOT_FOUND, headers, Vec::new()),
+        Some(bytes) if state.truncated_files.contains(&name) => {
+            let half = bytes[..bytes.len() / 2].to_vec();
+            let body = futures_lite::stream::iter([
+                Ok(half),
+                Err(std::io::Error::other("the connection dropped")),
+            ]);
+            (StatusCode::OK, headers, axum::body::Body::from_stream(body)).into_response()
+        }
+        Some(bytes) => (StatusCode::OK, headers, bytes.clone()).into_response(),
+        None => (StatusCode::NOT_FOUND, headers, Vec::new()).into_response(),
     }
 }
 
@@ -484,6 +503,58 @@ async fn a_failed_enclosure_download_stops_the_pass_and_is_retried() -> TestResu
 
     assert_eq!(report.appended.len(), 2);
     assert_eq!(imported_titles(&peer).await, ["one", "two", "three"]);
+    Ok(())
+}
+
+/// An enclosure is downloaded to a file in `download_dir`, which is left empty, and stored from
+/// there whole: here several blocks' worth, which must read back byte for byte.
+#[tokio::test]
+async fn an_enclosure_is_downloaded_to_a_file_and_stored_from_it() -> TestResult {
+    let server = FixtureServer::start().await;
+    let episode: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+    server.add_file("episode.mp3", &episode);
+    server.set_entries(&[entry("one", 1, Some("episode.mp3"))]);
+    let peer = writer_peer().await;
+    let download_dir = tempfile::tempdir()?;
+    let options = ImportOptions {
+        download_dir: download_dir.path().to_path_buf(),
+        ..ImportOptions::default()
+    };
+    let mut importer = RssImporter::open(&peer, server.feed_url(), options).await?;
+
+    importer.import_once().await?;
+
+    let (_, one) = &imported_items(&peer).await[0];
+    assert_eq!(one.enclosures[0], BlobKey::of_blob(&episode));
+    assert_eq!(stored_file(&peer, &one.enclosures[0]).await.0, episode);
+    assert_eq!(std::fs::read_dir(download_dir.path())?.count(), 0);
+    Ok(())
+}
+
+/// A download that breaks off part way is an error, as before, and stores nothing: the next pass
+/// downloads it again from the start.
+#[tokio::test]
+async fn a_download_cut_off_part_way_stores_nothing_and_is_retried() -> TestResult {
+    let server = FixtureServer::start().await;
+    let episode: Vec<u8> = (0..200_000).map(|index| (index % 249) as u8).collect();
+    server.add_file("episode.mp3", &episode);
+    server.set_truncated("episode.mp3", true);
+    server.set_entries(&[entry("one", 1, Some("episode.mp3"))]);
+    let peer = writer_peer().await;
+    let mut importer =
+        RssImporter::open(&peer, server.feed_url(), ImportOptions::default()).await?;
+
+    let failed = importer.import_once().await;
+    assert!(
+        matches!(&failed, Err(ImportError::Download { .. })),
+        "{failed:?}"
+    );
+    assert!(peer.keyed_blobs().get_keys().await?.is_empty());
+
+    server.set_truncated("episode.mp3", false);
+    importer.import_once().await?;
+    let (_, one) = &imported_items(&peer).await[0];
+    assert_eq!(stored_file(&peer, &one.enclosures[0]).await.0, episode);
     Ok(())
 }
 

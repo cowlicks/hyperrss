@@ -11,7 +11,7 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use futures_lite::{Stream, StreamExt};
+use futures_lite::{AsyncRead, Stream, StreamExt};
 use hyperbee::{Hyperbee, HyperbeeError, traverse::TraverseConfig};
 use hyperblobs::{
     GetOptions, Hyperblobs, HyperblobsBuilder, HyperblobsBuilderError, PutBlob, PutOptions,
@@ -23,7 +23,7 @@ use hypercore::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{BlobKey, Metadata};
+use crate::{BlobHasher, BlobKey, Metadata};
 
 /// Errors produced by [`KeyedBlobs`].
 #[derive(Error, Debug)]
@@ -47,6 +47,35 @@ pub enum KeyedBlobsError {
     /// A key in `blob_keys` is not a [`BlobKey`], so another writer broke the schema.
     #[error("key {0:?} in blob_keys is not a blob key")]
     InvalidStoredKey(Vec<u8>),
+    /// [`KeyedBlobs::put_reader`] was given bytes that are not the blob its key names. They were
+    /// written to `blobs` but not recorded, so they belong to no blob.
+    #[error("the blob put as {expected} has key {actual}")]
+    WrongKey {
+        /// The key given.
+        expected: BlobKey,
+        /// The key of the bytes read.
+        actual: BlobKey,
+    },
+}
+
+/// `inner`, hashing what is read through it into a [`BlobHasher`].
+struct HashingReader<R> {
+    inner: R,
+    hasher: BlobHasher,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for HashingReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(context, buffer);
+        if let std::task::Poll::Ready(Ok(read)) = poll {
+            self.hasher.update(&buffer[..read]);
+        }
+        poll
+    }
 }
 
 /// The value stored under a [`BlobKey`] in `blob_keys`: where the blob is in `blobs`, and what it
@@ -141,17 +170,47 @@ impl KeyedBlobs {
         blob: &[u8],
         metadata: Option<Metadata>,
     ) -> Result<BlobPutOutcome, KeyedBlobsError> {
-        let blob_key = BlobKey::of_blob(blob);
+        self.put_reader(BlobKey::of_blob(blob), blob, metadata)
+            .await
+    }
+
+    /// Store the blob `reader` yields, whose key is `blob_key`, with its `metadata`, unless the
+    /// store already holds it, in which case nothing is read. As [`KeyedBlobs::put`], for a blob
+    /// too large to hold in memory: work out its key as it is staged somewhere (with a
+    /// [`BlobHasher`]), then give it here, read from where it was staged.
+    ///
+    /// # Errors
+    /// [`KeyedBlobsError::WrongKey`] if the bytes read are not the blob `blob_key` names. Like a
+    /// failed read, that leaves the bytes written before it in `blobs`, belonging to no blob, so
+    /// read from a complete copy (a file) rather than from the network.
+    pub async fn put_reader(
+        &self,
+        blob_key: BlobKey,
+        reader: impl AsyncRead + Unpin,
+        metadata: Option<Metadata>,
+    ) -> Result<BlobPutOutcome, KeyedBlobsError> {
         if self.keys.get(blob_key.as_str().as_bytes()).await?.is_some() {
             return Ok(BlobPutOutcome {
                 blob_key,
                 newly_stored: false,
             });
         }
-        let entry = BlobEntry {
-            id: self.blobs.put(blob, &PutOptions::default()).await?,
-            metadata,
+        let mut hashing = HashingReader {
+            inner: reader,
+            hasher: BlobHasher::default(),
         };
+        let id = self
+            .blobs
+            .put_reader(&mut hashing, &PutOptions::default())
+            .await?;
+        let actual = hashing.hasher.finish();
+        if actual != blob_key {
+            return Err(KeyedBlobsError::WrongKey {
+                expected: blob_key,
+                actual,
+            });
+        }
+        let entry = BlobEntry { id, metadata };
         let entry_bytes = serde_json::to_vec(&entry).expect("a BlobEntry always serializes");
         self.keys
             .put(blob_key.as_str().as_bytes(), Some(&entry_bytes))
@@ -324,6 +383,54 @@ mod test {
             chunks.push(chunk?);
         }
         Ok(chunks)
+    }
+
+    /// A blob put from a reader is stored under the key given, as `put` would store it.
+    #[tokio::test]
+    async fn put_reader_stores_a_blob_under_its_key() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let blob = patterned_bytes(TWO_AND_A_HALF_BLOCKS);
+        let key = BlobKey::of_blob(&blob);
+        let outcome = keyed_blobs.put_reader(key.clone(), &blob[..], None).await?;
+        assert!(outcome.newly_stored);
+        assert_eq!(outcome.blob_key, key);
+        assert_eq!(keyed_blobs.get(&key).await?, Some(blob.clone()));
+
+        // Stored already: nothing is read, so even a reader that would fail is fine.
+        let unread = keyed_blobs
+            .put_reader(key.clone(), FailingReader, None)
+            .await?;
+        assert!(!unread.newly_stored);
+        assert!(!keyed_blobs.put(&blob, None).await?.newly_stored);
+        Ok(())
+    }
+
+    struct FailingReader;
+
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("never read")))
+        }
+    }
+
+    #[tokio::test]
+    async fn put_reader_refuses_bytes_that_are_not_the_keys_blob() -> Result<(), KeyedBlobsError> {
+        let keyed_blobs = new_keyed_blobs().await;
+        let claimed = BlobKey::of_blob(b"what was downloaded");
+        let result = keyed_blobs
+            .put_reader(claimed.clone(), &b"something else"[..], None)
+            .await;
+        assert!(matches!(
+            result,
+            Err(KeyedBlobsError::WrongKey { expected, actual })
+                if expected == claimed && actual == BlobKey::of_blob(b"something else")
+        ));
+        assert_eq!(keyed_blobs.get(&claimed).await?, None, "not recorded");
+        Ok(())
     }
 
     #[tokio::test]
